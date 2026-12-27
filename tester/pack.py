@@ -42,6 +42,8 @@ assert len(cards) == 40
 (files / "version.txt").write_text(version + "\n")
 (files / "macos.txt").write_text(MACOS + "\n")
 shutil.copytree(here / "licences", files / "licences")
+shutil.copy(root / "LICENSE", files / "licences/Hackbook Radeon.txt")
+shutil.copy(root / "kext/LICENSE-AMD.txt", files / "licences/AMD firmware.txt")
 for script in ("1-make-stick.command", "2-make-report.command"):
     shutil.copy(here / script, out)
     (out / script).chmod(0o755)

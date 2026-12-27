@@ -1,6 +1,6 @@
 [package]
 name = "radeon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Works out what Apple's Radeon drivers need for a card that Apple left out"
 license = "BSD-3-Clause"
