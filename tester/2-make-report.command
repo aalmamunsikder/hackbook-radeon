@@ -22,6 +22,10 @@ printf 'Anything else we should know? '; read -r more || more=""
 case "$seen" in 1) seen="1 desktop, quick";; 2) seen="2 desktop, slow or wrong";; 3) seen="3 black screen";; 4) seen="4 text, stopped";; 5) seen="5 restarted by itself";; 6) seen="6 macOS did not begin";; *) seen="7 something else ($seen)";; esac
 say "seen: $seen" "cable: $cable" "more: $more" > "$out/answers.txt"
 
+say "" "macOS may ask for your password now, to show the system's own messages. You don't see it while you type."
+sudo dmesg > "$out/messages.txt" || rm -f "$out/messages.txt"
+kept=/private/var/log/HackbookRadeon.txt   # the driver writes it during the test
+if [ -f $kept ]; then { ls -lT $kept; cat $kept; } > "$out/driver.txt"; sudo -n rm -f $kept; fi
 say "" "Collecting. This takes a few minutes."
 { sw_vers; uname -v; sysctl -n machdep.cpu.brand_string hw.model hw.memsize; say "boot arguments: $(sysctl -n kern.bootargs)"; uptime; } > "$out/pc.txt" 2>&1
 { say "== our driver"; ioreg -r -c HackbookRadeon -w0
@@ -29,7 +33,7 @@ say "" "Collecting. This takes a few minutes."
   say "== cards"; ioreg -l -w0 -c IOPCIDevice | grep -E '\+-o |"(vendor-id|device-id|revision-id|subsystem-id|subsystem-vendor-id|class-code|IOName|pcidebug|HackbookRadeon|IOPCIExpressLinkStatus)"' | grep -B12 -A4 -i -E '"vendor-id" = <0210'
   say "== graphics"; for k in IOAccelerator IOFramebuffer; do ioreg -r -c $k -d 1 -w0; done
   system_profiler SPDisplaysDataType; } 2>&1 | grep -v -i -E 'EDID|serial' > "$out/graphics.txt"
-log show --last 2d --style compact --predicate 'processID == 0 AND (eventMessage CONTAINS[c] "radeon" OR eventMessage CONTAINS[c] "AMD" OR eventMessage CONTAINS "GPU" OR eventMessage CONTAINS "IOAccel" OR eventMessage CONTAINS[c] "lilu" OR eventMessage CONTAINS "Darwin Kernel Version" OR eventMessage CONTAINS "AGDP" OR eventMessage CONTAINS "psp")' 2>&1 | tail -n 30000 > "$out/log.txt"
+log show --last 2d --style compact --predicate 'processID == 0 AND (sender CONTAINS[c] "radeon" OR eventMessage CONTAINS[c] "radeon" OR eventMessage CONTAINS[c] "AMD" OR eventMessage CONTAINS "GPU" OR eventMessage CONTAINS "IOAccel" OR eventMessage CONTAINS[c] "lilu" OR eventMessage CONTAINS "Darwin Kernel Version" OR eventMessage CONTAINS "AGDP" OR eventMessage CONTAINS "psp")' 2>&1 | tail -n 30000 > "$out/log.txt"
 mkdir "$out/crashes"
 for d in /Library/Logs/DiagnosticReports "$HOME/Library/Logs/DiagnosticReports"; do
   find "$d" -maxdepth 1 -type f -mtime -3 \( -name '*.panic' -o -name '*gpu*' -o -name 'WindowServer*' \) -exec cp {} "$out/crashes/" \; 2>/dev/null

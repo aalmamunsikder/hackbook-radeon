@@ -39,7 +39,7 @@ You need a desktop PC that starts macOS Sequoia with OpenCore, one of these card
 
 Each place is compared with what is expected first. If one is different, nothing at all is written in that driver.
 
-Boot arguments: `-radeonoff`, `-radeondbg`, `-radeonbeta`. `radeontrial=0x743f` makes the changes for that card number without a card. What the driver did: `ioreg -r -c HackbookRadeon`.
+Boot arguments: `-radeonoff`, `-radeondbg`, `-radeonbeta`. `radeontrial=0x743f` makes the changes for that card number without a card. What the driver did: `ioreg -r -c HackbookRadeon`. With `-radeondbg` it also keeps a text file, `/var/log/HackbookRadeon.txt`, because macOS can't show the saved messages of a driver that OpenCore adds.
 
 ## Build it
 

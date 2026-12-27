@@ -73,7 +73,8 @@ for v in /Volumes/*; do
   [ "$v" != "$STICK" ] && [ -r "$v/EFI/OC/config.plist" ] && [ -r "$v/EFI/OC/OpenCore.efi" ] || continue
   diskutil info -plist "$v" > "$tmp/info.plist" 2>/dev/null || continue
   count=$((count + 1)); place[count]=$v
-  what[count]="$(about VolumeName) on $(about MediaName) ($(about ParentWholeDisk)), changed $(stat -f %Sm -t %Y-%m-%d "$v/EFI/OC/config.plist")"
+  model=$(diskutil info "$(about ParentWholeDisk)" 2>/dev/null | sed -n 's/^ *Device \/ Media Name: *//p')
+  what[count]="$(about VolumeName) on ${model:-a drive} ($(about ParentWholeDisk)), changed $(stat -f %Sm -t %Y-%m-%d "$v/EFI/OC/config.plist")"
   [ -n "$own" ] && [ "$(about DiskUUID)" = "$own" ] && sure=$count
 done
 [ $count -gt 0 ] || stop "No OpenCore startup files were found." "The test needs a PC that starts macOS with OpenCore. If yours are on a USB stick, plug it in as well."

@@ -12,7 +12,8 @@
 #define xStringify(a) stringify(a)
 #define stringify(a) #a
 #define ADDPR(a) HackbookRadeon_##a
-#define SYSLOG(area, text, ...) printf("    log: " text "\n", ##__VA_ARGS__)
+#define LOG(text, ...) printf("    log: " text "\n", ##__VA_ARGS__)
+#define keepSaid()
 #define lilu_os_memcpy memcpy
 #define arrsize(a) (sizeof(a) / sizeof(*a))
 using mach_vm_address_t = uint64_t;
@@ -105,6 +106,7 @@ struct PluginConfiguration {
 // Parts of the kernel that only the trial in a running macOS uses.
 using thread_t = void *; using wait_result_t = int; using OSReturn = int;
 inline void IOSleep(unsigned) {}
+static constexpr unsigned kOSKextReturnDeferred = 0xdc008011;
 inline OSReturn OSKextLoadKextWithIdentifier(const char *) { return 0; }
 inline thread_t current_thread() { return nullptr; }
 inline void thread_terminate(thread_t) {}

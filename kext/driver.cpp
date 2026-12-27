@@ -19,6 +19,83 @@
 #include "firmware.hpp"
 #include "start_values.hpp"
 
+#ifndef LOG
+#include <Headers/kern_file.hpp>
+#include <sys/mount.h>
+#include <sys/vnode_if.h>
+
+// What the driver says goes to the screen. macOS can't show the saved messages of a driver that OpenCore adds, so with
+// -radeondbg it also goes into a file of its own: after a black screen that file is all there is.
+static char said[16384];
+static size_t saidEnd;
+__attribute__((format(printf, 1, 2))) static void LOG(const char *format, ...) {
+	char text[256];
+	va_list values;
+	va_start(values, format);
+	vsnprintf(text, sizeof(text), format, values);
+	va_end(values);
+	if (lilu_get_interrupts_enabled()) IOLog("HackbookRadeon: %s\n", text);
+	uint64_t time;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &time);
+	char line[300];
+	snprintf(line, sizeof(line), "%5llu.%03llu %s\n", time / 1000000000, time / 1000000 % 1000, text);
+	auto size = strlen(line);
+	auto at = __atomic_fetch_add(&saidEnd, size, __ATOMIC_RELAXED);
+	if (at + size <= sizeof(said)) lilu_os_memcpy(said + at, line, size);
+}
+
+// Writes the file, down to the disk: the next thing may be that somebody switches the PC off.
+static bool writeSaid(size_t size) {
+	auto context = vfs_context_create(nullptr);
+	vnode_t file {NULLVP};
+	auto error = vnode_open("/private/var/log/HackbookRadeon.txt", O_TRUNC | O_CREAT | FWRITE | O_NOFOLLOW, 0644, VNODE_LOOKUP_NOFOLLOW, &file, context);
+	if (!error) {
+		error = FileIO::writeFileData(said, 0, size, file, context);
+		if (!error) error = VNOP_FSYNC(file, MNT_WAIT, context);
+		vnode_close(file, FWASWRITTEN, context);
+	}
+	vfs_context_rele(context);
+	return !error;
+}
+
+// Tells which graphics parts macOS has started.
+static void tellParts() {
+	static const char *kinds[] {"IOAccelerator", "IOFramebuffer"};
+	static char before[arrsize(kinds)][200];
+	for (size_t kind = 0; kind < arrsize(kinds); kind++) {
+		char now[200] {};
+		auto matching = IOService::serviceMatching(kinds[kind]);
+		if (!matching) continue;
+		if (auto found = IOService::getMatchingServices(matching)) {
+			while (auto part = OSDynamicCast(IOService, found->getNextObject())) {
+				strlcat(now, " ", sizeof(now));
+				strlcat(now, part->getMetaClass()->getClassName(), sizeof(now));
+			}
+			found->release();
+		}
+		matching->release();
+		if (!strcmp(now, before[kind])) continue;
+		strlcpy(before[kind], now, sizeof(before[kind]));
+		LOG("%s:%s", kinds[kind], now[0] ? now : " none");
+	}
+}
+
+static void keep(void *, wait_result_t) {
+	size_t written {0};
+	for (int round = 0; round < 300; round++) {   // ten minutes
+		IOSleep(2000);
+		tellParts();
+		auto size = min(__atomic_load_n(&saidEnd, __ATOMIC_RELAXED), sizeof(said));
+		if (size != written && writeSaid(size)) written = size;   // fails until macOS has opened the disk
+	}
+	thread_terminate(current_thread());
+}
+static void keepSaid() {
+	thread_t thread;
+	if (checkKernelArgument("-radeondbg") && kernel_thread_start(keep, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+#endif
+
 static constexpr uint32_t Family = 0x8f;             // Navi
 static constexpr uint32_t AnyRevision = 0xdeadcafe;  // Apple's own sign for it
 static constexpr uint32_t AnyBoard = 0xffffffff;     // the same in the list of capabilities
@@ -101,11 +178,15 @@ static void askForDrivers(void *, wait_result_t) {
 	IOSleep(60000);
 	for (size_t which = 0; which < Policy; which++) {
 		auto answer = OSKextLoadKextWithIdentifier(kexts[which].id);
-		SYSLOG("radeon", "trial: asked for %s, answer %x", kexts[which].id, answer);
-		IOSleep(5000);
+		for (int again = 0; answer == kOSKextReturnDeferred && again < 24; again++) {   // macOS is still busy with its start
+			IOSleep(5000);
+			answer = OSKextLoadKextWithIdentifier(kexts[which].id);
+		}
+		LOG("trial: asked for %s, answer %x", kexts[which].id, answer);
+		for (int wait = 0; wait < 10 && !strcmp(state.kexts[which], "not loaded"); wait++) IOSleep(3000);
 	}
 	tell();
-	SYSLOG("radeon", "trial: library %s, graphics %s, display %s, board check %s", state.kexts[Library], state.kexts[Graphics], state.kexts[Display], state.kexts[Policy]);
+	LOG("trial: library %s, graphics %s, display %s, board check %s", state.kexts[Library], state.kexts[Graphics], state.kexts[Display], state.kexts[Policy]);
 	thread_terminate(current_thread());
 }
 
@@ -158,7 +239,7 @@ public:
 		auto at = patcher.solveSymbol(index, symbol);
 		if (patcher.getError() != KernelPatcher::Error::NoError || !at || at < start) {
 			patcher.clearError();
-			SYSLOG("radeon", "%s was not found", symbol);
+			LOG("%s was not found", symbol);
 			fail("a part of the driver was not found");
 			return nullptr;
 		}
@@ -218,7 +299,7 @@ public:
 		for (size_t i = 0; i < count; i++)
 			lilu_os_memcpy(list[i].at, list[i].bytes, list[i].length);
 		MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
-		SYSLOG("radeon", "%lu changes made", count);
+		LOG("%lu changes made", count);
 		return true;
 	}
 };
@@ -232,7 +313,7 @@ static uint32_t getExternalFirmware(void *context, void *to, const char *name) {
 			auto &part = state.chip->security[i];
 			if (strcmp(name, part.name) != 0) continue;
 			lilu_os_memcpy(to, part.data, part.size);
-			SYSLOG("radeon", "%s goes to the card", name);
+			LOG("%s goes to the card", name);
 			return 0;
 		}
 	}
@@ -573,7 +654,7 @@ static void loaded(void *, KernelPatcher &patcher, size_t index, mach_vm_address
 		}
 		changes.apply();
 		state.kexts[which] = !changes.good() ? changes.fault : changes.any() ? "ready" : "nothing to do";
-		SYSLOG("radeon", "%s: %s", kexts[which].id, state.kexts[which]);
+		LOG("%s: %s", kexts[which].id, state.kexts[which]);
 		tell();
 		return;
 	}
@@ -635,7 +716,7 @@ static void look(void *, KernelPatcher &) {
 		if (mine) {
 			choose(*mine, 0);
 			navi = true;
-			SYSLOG("radeon", "trial for %x", state.device);
+			LOG("trial for %x", state.device);
 		}
 	}
 	bool needed[Kexts] {};
@@ -648,7 +729,7 @@ static void look(void *, KernelPatcher &) {
 		kexts[which].switchOff();
 		state.kexts[which] = "not needed";
 	}
-	SYSLOG("radeon", "card: %s %x", state.card, state.device);
+	LOG("card: %s %x", state.card, state.device);
 	tell();
 }
 
@@ -666,6 +747,7 @@ PluginConfiguration ADDPR(config) {
 	KernelVersion::Sequoia,
 	KernelVersion::Sequoia,
 	[]() {
+		keepSaid();
 		lilu.onPatcherLoadForce(look);
 		lilu.onKextLoadForce(kexts, Kexts, loaded);
 	}

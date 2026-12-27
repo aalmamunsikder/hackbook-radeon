@@ -59,7 +59,7 @@ table{border-collapse:collapse;width:100%;font-size:10.6pt}td{padding:2.5mm 0;bo
 
 <section><p class="step">At any time</p><h2>The way back</h2>
 <ol><li>Hold the power button until the PC is off.</li><li>Take the USB stick out.</li><li>Connect the monitor to where it was before.</li><li>Switch on. The PC starts as it always did.</li></ol>
-<div class="box"><p>The driver is only on the stick. It isn't installed in macOS, and nothing was written to your startup files or your firmware's boot list.</p></div>
+<div class="box"><p>The driver is only on the stick. It isn't installed in macOS, and nothing was written to your startup files or your firmware's boot list. It leaves one small text file with what it did (/var/log/HackbookRadeon.txt). The report takes that file along and deletes it.</p></div>
 <h3>If it doesn't start as before</h3>
 <p>Switch off once more and pull the power plug for ten seconds. If the firmware asks, choose your normal drive in the boot menu. Still stuck? In OpenCore's start menu, press the space bar and choose <b>Reset NVRAM</b> if it's there, then start again.</p>
 <h3>When you're done testing</h3>
@@ -71,7 +71,7 @@ table{border-collapse:collapse;width:100%;font-size:10.6pt}td{padding:2.5mm 0;bo
 <ol><li>Start macOS, either from the stick if that worked, or the normal way. Plug the stick in.</li>
 <li>Open <b>Terminal</b>, type <code>bash</code> and a space, drag <b>2-make-report.command</b> into it and press Return.</li>
 <li>Answer three short questions and wait a few minutes. A file named <b>Radeon report</b> appears on your desktop.</li>
-<li>Send that file to the person who gave you this package, with your photo.</li></ol>
+<li>Send that file and your photo to the person who gave you this package, or as a new issue at<br><b>github.com/aalmamunsikder/hackbook-radeon</b>.</li></ol>
 <div class="box"><p>The report holds text only: your card, processor and macOS version, what the graphics drivers wrote, and crash reports of the last three days. Your name, the PC's name and serial numbers are taken out. Nothing is sent by itself, and you can read it all first.</p></div>
 <h3>One more try, if you like</h3>
 <p>Did it fail? Run <b>1-make-stick.command</b> again and choose <b>2</b>. This tries it with WhateverGreen, if your startup files have it. Then start with the stick and make a second report.</p>
