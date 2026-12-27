@@ -1,0 +1,70 @@
+# Builds the driver from the source and makes the package for testers.
+# Every push and pull request: the package is under "Artifacts" of the run.
+# A tag like v0.2.0: a draft release with the package, which a person then checks and publishes.
+# Apple's files are not here, so the check against Apple's own code (kext/test/run.sh) runs on a PC of ours.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Keep the build tools
+        uses: actions/cache@v4
+        with:
+          path: target/tools
+          key: tools-${{ hashFiles('kext/get.sh', 'kext/tools.lock', 'kext/firmware.sums') }}
+      - name: Get the tools, AMD's firmware and the official releases
+        run: kext/get.sh
+      - name: Check the scripts
+        run: |
+          bash -n tester/1-make-stick.command
+          bash -n tester/2-make-report.command
+          shellcheck -S error tester/*.command kext/*.sh
+      - name: Test the tool
+        run: cargo test --release
+      - name: Build the driver
+        run: kext/build.sh target/tools/firmware
+      - name: Make the package
+        run: |
+          python3 tester/guide.py
+          python3 tester/pack.py
+          (cd target/tester && sha256sum *.zip | tee sums.txt)
+          sha256sum target/kext/HackbookRadeon.kext/Contents/MacOS/HackbookRadeon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tester-package
+          path: |
+            target/tester/*.zip
+            target/tester/sums.txt
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: tester-package }
+      - name: Make a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" *.zip sums.txt --repo "$GITHUB_REPOSITORY" --draft --prerelease --title "Radeon test ${TAG#v}" --notes "For testers with a Radeon RX 6000 card. Read 'Read me first.pdf' in the package before anything else."

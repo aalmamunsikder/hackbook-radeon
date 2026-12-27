@@ -1,0 +1,5 @@
+# Git never changes a file: many tests compare bytes, and Windows would get other line endings.
+* -text
+*.webp binary
+*.png binary
+*.ttf binary

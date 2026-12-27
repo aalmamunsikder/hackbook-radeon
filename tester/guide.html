@@ -1,0 +1,79 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Hackbook Radeon test: read me first</title>
+<style>
+@font-face{font-family:Inter;src:url(FONT) format("truetype");font-weight:100 900}
+@page{size:148mm 210mm;margin:0}
+*{box-sizing:border-box}
+body{margin:0;font:400 11.4pt/1.5 Inter,sans-serif;color:#1d1d1f;-webkit-print-color-adjust:exact}
+section{width:148mm;height:210mm;padding:15mm 14mm 13mm;break-after:page;position:relative;overflow:hidden}
+section:last-child{break-after:auto}
+h1{font-size:29pt;line-height:1.08;letter-spacing:-.025em;margin:0 0 4mm;font-weight:680}
+h2{font-size:20pt;line-height:1.15;letter-spacing:-.02em;margin:0 0 5mm;font-weight:660}
+h3{font-size:11.4pt;margin:5mm 0 1mm;font-weight:640}
+p{margin:0 0 3mm}.lead{font-size:13pt;line-height:1.45;color:#424245}
+.step{color:#0066cc;font-weight:620;font-size:10.5pt;margin:0 0 1mm}
+ol,ul{margin:0 0 3mm;padding:0;list-style:none}ol{counter-reset:n}
+ol>li{counter-increment:n;position:relative;padding:0 0 3.2mm 9mm}
+ol>li:before{content:counter(n);position:absolute;left:0;top:.2mm;width:6mm;height:6mm;border-radius:50%;background:#0071e3;color:#fff;font:640 9pt/6mm Inter;text-align:center}
+ul>li{position:relative;padding:0 0 1.8mm 5mm}ul>li:before{content:"";position:absolute;left:.6mm;top:2.5mm;width:1.5mm;height:1.5mm;border-radius:50%;background:#86868b}
+.box{background:#f5f5f7;border-radius:3.5mm;padding:4mm 5mm;margin:0 0 4mm}.box p:last-child,.box ul:last-child{margin-bottom:0}.box ul>li:last-child{padding-bottom:0}
+table{border-collapse:collapse;width:100%;font-size:10.6pt}td{padding:2.5mm 0;border-top:.25mm solid #d2d2d7;vertical-align:top}tr:first-child td{border-top:0}td:first-child{font-weight:600;padding-right:5mm;width:40%}
+.set td{padding:1mm 0;border:0}code,kbd{font:500 10pt/1.4 "DejaVu Sans Mono",monospace;background:#e8e8ed;border-radius:1.2mm;padding:.4mm 1.6mm}
+.foot{position:absolute;left:14mm;right:14mm;bottom:7mm;font-size:8pt;color:#86868b;display:flex;justify-content:space-between}
+.icon{width:13mm;height:13mm;margin:0 0 5mm;display:block}
+</style>
+<section>
+<img class="icon" src="ICON">
+<h1>Radeon test:<br>read me first</h1>
+<p class="lead">You're trying a new, free graphics driver for the Radeon cards that Apple left out. Everything runs from a USB stick. Your normal startup files stay as they are.</p>
+<h3>You need</h3>
+<ul><li>a desktop PC that starts macOS Sequoia with OpenCore</li><li>a Radeon RX 6000 card that macOS doesn't run</li><li>an empty USB stick, and about 30 minutes</li><li>your phone: for photos, and to read this while the PC is off</li></ul>
+<div class="box"><p><b>Before you start, please know:</b></p><ul><li>No real card has run it yet. Expect a black screen.</li><li>The stick starts your normal macOS, with your files. Have a backup, and close your work first.</li><li>No real work while it runs from the stick, please.</li><li>RX 6300, 6400 and 6500 XT: no video acceleration yet, and two screens at most.</li></ul></div>
+<div class="foot"><span>Hackbook Radeon test VERSION</span><span>1</span></div></section>
+
+<section><p class="step">Step 1</p><h2>Make the USB stick</h2>
+<ol><li>Start macOS as always and copy this package to your desktop. Unpack it there.</li>
+<li>Plug in the empty USB stick and open <b>Disk Utility</b>. In the menu <b>View</b>, choose <b>Show All Devices</b>.</li>
+<li>On the left, select the <b>top line of the stick</b>. Check the name and size twice: it must be the stick. Click <b>Erase</b> and set:
+<div class="box" style="margin:2.5mm 0 0"><table class="set"><tr><td>Name</td><td>RADEON</td></tr><tr><td>Format</td><td>MS-DOS (FAT)</td></tr><tr><td>Scheme</td><td>Master Boot Record</td></tr></table></div></li>
+<li>Open <b>Terminal</b>. Type <code>bash</code> and a space. Then drag the file <b>1-make-stick.command</b> into the window and press Return.</li>
+<li>If macOS asks whether Terminal may open files on the desktop or the stick, choose <b>Allow</b>. Type your password when it asks; you won't see it while typing.</li></ol>
+<div class="box"><p>At the end it says <b>DONE</b> and lists what's different on the stick. If it says <b>STOPPED</b>, it tells you why, and nothing on your PC was changed.</p></div>
+<div class="foot"><span>Hackbook Radeon test VERSION</span><span>2</span></div></section>
+
+<section><p class="step">Step 2</p><h2>Start with the stick</h2>
+<ol><li>Switch the PC off. Connect your monitor to the <b>Radeon card</b>, not to the mainboard.</li>
+<li>Switch on and press the key for the boot menu again and again:
+<div class="box" style="margin:2.5mm 0 0"><table class="set"><tr><td>ASUS</td><td>F8</td></tr><tr><td>Gigabyte, Dell, Lenovo</td><td>F12</td></tr><tr><td>MSI, ASRock</td><td>F11</td></tr><tr><td>HP</td><td>Esc or F9</td></tr></table></div></li>
+<li>Choose the USB stick, then your macOS in the start menu.</li>
+<li>White text runs over the screen. That's right for this test. Now <b>wait five minutes</b>, even if the screen goes black.</li></ol>
+<div class="box"><p><b>Turn the page now.</b> It says what to do when the desktop comes, when the text stops, and when the screen stays black.</p></div>
+<div class="foot"><span>Hackbook Radeon test VERSION</span><span>3</span></div></section>
+
+<section><p class="step">Step 2</p><h2>What do you see?</h2>
+<table><tr><td>The desktop comes</td><td>Great! Open a few windows and a web page. Then go to step 3 while you're still there.</td></tr>
+<tr><td>Text stops</td><td>Take a sharp photo of the whole screen.</td></tr>
+<tr><td>The screen is black</td><td>Still black after five minutes? Remember when it happened: at once, or after how much text.</td></tr>
+<tr><td>The PC restarts</td><td>Take a photo or video of the last text if you can. Then take the stick out, so the PC doesn't start from it again.</td></tr></table>
+<h3>Then</h3><p>Did the desktop come? Make the report (step 3) right away, and switch the PC off when you're done. If not, take the way back on the next page, and make the report from your normal macOS.</p>
+<div class="foot"><span>Hackbook Radeon test VERSION</span><span>4</span></div></section>
+
+<section><p class="step">At any time</p><h2>The way back</h2>
+<ol><li>Hold the power button until the PC is off.</li><li>Take the USB stick out.</li><li>Connect the monitor to where it was before.</li><li>Switch on. The PC starts as it always did.</li></ol>
+<div class="box"><p>The driver is only on the stick. It isn't installed in macOS, and nothing was written to your startup files or your firmware's boot list.</p></div>
+<h3>If it doesn't start as before</h3>
+<p>Switch off once more and pull the power plug for ten seconds. If the firmware asks, choose your normal drive in the boot menu. Still stuck? In OpenCore's start menu, press the space bar and choose <b>Reset NVRAM</b> if it's there, then start again.</p>
+<h3>When you're done testing</h3>
+<p>Erase the stick in Disk Utility. That removes the driver completely.</p>
+<div class="foot"><span>Hackbook Radeon test VERSION</span><span>5</span></div></section>
+
+<section><p class="step">Step 3</p><h2>Send us the report</h2>
+<p>Please send one in any case. A black screen teaches us as much as a desktop does.</p>
+<ol><li>Start macOS, either from the stick if that worked, or the normal way. Plug the stick in.</li>
+<li>Open <b>Terminal</b>, type <code>bash</code> and a space, drag <b>2-make-report.command</b> into it and press Return.</li>
+<li>Answer three short questions and wait a few minutes. A file named <b>Radeon report</b> appears on your desktop.</li>
+<li>Send that file to the person who gave you this package, with your photo.</li></ol>
+<div class="box"><p>The report holds text only: your card, processor and macOS version, what the graphics drivers wrote, and crash reports of the last three days. Your name, the PC's name and serial numbers are taken out. Nothing is sent by itself, and you can read it all first.</p></div>
+<h3>One more try, if you like</h3>
+<p>Did it fail? Run <b>1-make-stick.command</b> again and choose <b>2</b>. This tries it with WhateverGreen, if your startup files have it. Then start with the stick and make a second report.</p>
+<p><b>Thank you.</b> Without testers, this driver can't be made.</p>
+<div class="foot"><span>Hackbook Radeon test VERSION. Not made by or connected to Apple or AMD.</span><span>6</span></div></section></html>

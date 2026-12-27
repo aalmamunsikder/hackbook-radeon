@@ -1,0 +1,672 @@
+// Hackbook Radeon: lets Apple's own drivers run every card of the Radeon RX 6000 series.
+//
+// Apple's drivers know the RX 6600 and RX 6800 (Navi 23 and 21), and large parts already know the other two chips of the
+// series: Navi 22 (RX 6700) and Navi 24 (RX 6400, 6500 XT). This plug-in for Lilu fills the gaps in memory: entries in
+// Apple's tables, AMD's published firmware, and for the small Navi 24 the parts that this chip does not have.
+// It writes nothing at all unless the PC has such a card, and unless every place looks exactly as expected.
+//
+// Sources: AMD's open Linux driver (MIT) and Apple's binaries. See ../README.md.
+#include <Headers/kern_api.hpp>
+#include <Headers/kern_devinfo.hpp>
+#include <Headers/kern_iokit.hpp>
+#include <Headers/kern_util.hpp>
+#include <Headers/kern_version.hpp>
+#define LILU_CUSTOM_IOKIT_INIT 1
+#include <Headers/plugin_start.hpp>
+#include <libkern/OSKextLib.h>
+#include <mach/thread_act.h>
+#include <pexpert/pexpert.h>
+#include "firmware.hpp"
+#include "start_values.hpp"
+
+static constexpr uint32_t Family = 0x8f;             // Navi
+static constexpr uint32_t AnyRevision = 0xdeadcafe;  // Apple's own sign for it
+static constexpr uint32_t AnyBoard = 0xffffffff;     // the same in the list of capabilities
+
+// What is different from chip to chip.
+struct Chip {
+	const char *name;
+	uint32_t number;                       // 21 to 24
+	uint32_t revision;                     // the number that Apple's library and display driver use
+	uint32_t kind;                         // Apple's kind of card, which decides about the video firmware
+	uint32_t graphics;                     // version of the 3D part if it needs AMD's firmware: 0xa0302 is 10.3.2
+	const Part *parts; size_t partCount;   // AMD's firmware
+	const Security *security;
+	const StartValue *startValues;
+	bool small;                            // one shader engine, one copy engine, no video, two displays
+};
+static const Chip chips[] {
+	{"RX 6800 family (Navi 21)", 21, 0x28, 6, 0, nullptr, 0, nullptr, nullptr, false},
+	{"RX 6700 family (Navi 22)", 22, 0x32, 8, 0xa0302, navi22::graphicsParts, arrsize(navi22::graphicsParts), navi22::securityParts, navi22::startValues, false},
+	{"RX 6600 family (Navi 23)", 23, 0x3c, 8, 0, nullptr, 0, nullptr, nullptr, false},
+	{"RX 6400 family (Navi 24)", 24, 0x46, 8, 0xa0305, navi24::graphicsParts, arrsize(navi24::graphicsParts), navi24::securityParts, navi24::startValues, true},
+};
+static constexpr size_t SecurityParts = 4;
+static_assert(arrsize(navi22::securityParts) == SecurityParts && arrsize(navi24::securityParts) == SecurityParts, "four parts");
+
+// All card numbers of the series, from AMD's open driver. `apple`: macOS offers this one to its drivers itself.
+struct Card { uint16_t device; uint8_t chip; bool apple; };
+static const Card series[] {
+	{0x73a0, 21, false}, {0x73a1, 21, false}, {0x73a2, 21, true}, {0x73a3, 21, true}, {0x73a5, 21, false}, {0x73a8, 21, false},
+	{0x73a9, 21, false}, {0x73ab, 21, true}, {0x73ac, 21, false}, {0x73ad, 21, false}, {0x73ae, 21, false}, {0x73af, 21, false},
+	{0x73bf, 21, true},
+	{0x73c0, 22, false}, {0x73c1, 22, false}, {0x73c3, 22, false}, {0x73da, 22, false}, {0x73db, 22, false}, {0x73dc, 22, false},
+	{0x73dd, 22, false}, {0x73de, 22, false}, {0x73df, 22, false},
+	{0x73e0, 23, true}, {0x73e1, 23, false}, {0x73e2, 23, false}, {0x73e3, 23, true}, {0x73e8, 23, false}, {0x73e9, 23, false},
+	{0x73ea, 23, false}, {0x73eb, 23, false}, {0x73ec, 23, false}, {0x73ed, 23, false}, {0x73ef, 23, false}, {0x73ff, 23, true},
+	{0x7420, 24, false}, {0x7421, 24, false}, {0x7422, 24, false}, {0x7423, 24, false}, {0x7424, 24, false}, {0x743f, 24, false},
+};
+
+static const char *pathLibrary[] {"/System/Library/Extensions/AMDRadeonX6000HWServices.kext/Contents/PlugIns/AMDRadeonX6000HWLibs.kext/Contents/MacOS/AMDRadeonX6000HWLibs"};
+static const char *pathGraphics[] {"/System/Library/Extensions/AMDRadeonX6000.kext/Contents/MacOS/AMDRadeonX6000"};
+static const char *pathDisplay[] {"/System/Library/Extensions/AMDRadeonX6000Framebuffer.kext/Contents/MacOS/AMDRadeonX6000Framebuffer"};
+static const char *pathPolicy[] {"/System/Library/Extensions/AppleGraphicsControl.kext/Contents/PlugIns/AppleGraphicsDevicePolicy.kext/Contents/MacOS/AppleGraphicsDevicePolicy"};
+enum { Library, Graphics, Display, Policy, Kexts };
+static KernelPatcher::KextInfo kexts[Kexts] {
+	{"com.apple.kext.AMDRadeonX6000HWLibs", pathLibrary, 1, {}, {}, KernelPatcher::KextInfo::Unloaded},
+	{"com.apple.kext.AMDRadeonX6000", pathGraphics, 1, {}, {}, KernelPatcher::KextInfo::Unloaded},
+	{"com.apple.kext.AMDRadeonX6000Framebuffer", pathDisplay, 1, {}, {}, KernelPatcher::KextInfo::Unloaded},
+	{"com.apple.driver.AppleGraphicsDevicePolicy", pathPolicy, 1, {true}, {}, KernelPatcher::KextInfo::Unloaded},
+};
+
+// What happened, for `ioreg -c HackbookRadeon`. The service may start later than the changes are made.
+static struct {
+	const char *card {"not looked yet"};
+	const char *kexts[Kexts] {"not loaded", "not loaded", "not loaded", "not loaded"};
+	const Chip *chip {nullptr};
+	uint32_t device {0}, board {0};
+	bool apple {false};   // macOS offers the card to its drivers itself
+} state;
+static IOService *service;
+
+static void tell() {
+	auto to = service;
+	if (!to) return;
+	to->setProperty("Card", state.card);
+	to->setProperty("Card number", state.device, 32);
+	to->setProperty("Library", state.kexts[Library]);
+	to->setProperty("Graphics", state.kexts[Graphics]);
+	to->setProperty("Display", state.kexts[Display]);
+	to->setProperty("Board check", state.kexts[Policy]);
+}
+
+// `radeontrial=<card number>`: a try in a macOS without the card.
+static uint32_t trial() {
+	uint32_t device {0};
+	return PE_parse_boot_argn("radeontrial", &device, sizeof(device)) ? device : 0;
+}
+
+// Only for a trial: once macOS is up, asks it for Apple's drivers, which nothing else would load without a card.
+static void askForDrivers(void *, wait_result_t) {
+	IOSleep(60000);
+	for (size_t which = 0; which < Policy; which++) {
+		auto answer = OSKextLoadKextWithIdentifier(kexts[which].id);
+		SYSLOG("radeon", "trial: asked for %s, answer %x", kexts[which].id, answer);
+		IOSleep(5000);
+	}
+	tell();
+	SYSLOG("radeon", "trial: library %s, graphics %s, display %s, board check %s", state.kexts[Library], state.kexts[Graphics], state.kexts[Display], state.kexts[Policy]);
+	thread_terminate(current_thread());
+}
+
+class EXPORT PRODUCT_NAME : public IOService {
+	OSDeclareDefaultStructors(PRODUCT_NAME)
+public:
+	bool start(IOService *provider) override {
+		if (!IOService::start(provider)) return false;
+		service = this;
+		tell();
+		thread_t thread;
+		if (trial() && kernel_thread_start(askForDrivers, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+		return true;
+	}
+	void stop(IOService *provider) override {
+		service = nullptr;
+		IOService::stop(provider);
+	}
+};
+OSDefineMetaClassAndStructors(PRODUCT_NAME, IOService)
+
+// All changes for one of Apple's drivers. Nothing is written before every one was found and checked.
+class Changes {
+	static constexpr size_t Most = 128, Longest = 80;
+	struct Change { uint8_t *at; uint8_t length; uint8_t bytes[Longest]; };
+	Change *list {nullptr};
+	size_t count {0};
+	KernelPatcher &patcher;
+	const size_t index;
+	const mach_vm_address_t start;
+
+public:
+	const char *fault {nullptr};
+
+	Changes(KernelPatcher &patcher, size_t index, mach_vm_address_t start)
+		: patcher(patcher), index(index), start(start) {
+		list = Buffer::create<Change>(Most);
+		if (!list) fault = "no memory";
+	}
+	~Changes() { if (list) Buffer::deleter(list); }
+
+	bool good() const { return !fault; }
+	void fail(const char *why) {
+		if (!fault) fault = why;
+	}
+
+	// A symbol of Apple's driver. Its end can't be checked: macOS keeps the data of its drivers apart from their code.
+	uint8_t *find(const char *symbol) {
+		if (!good()) return nullptr;
+		auto at = patcher.solveSymbol(index, symbol);
+		if (patcher.getError() != KernelPatcher::Error::NoError || !at || at < start) {
+			patcher.clearError();
+			SYSLOG("radeon", "%s was not found", symbol);
+			fail("a part of the driver was not found");
+			return nullptr;
+		}
+		return reinterpret_cast<uint8_t *>(at);
+	}
+
+	void write(void *at, const void *bytes, size_t length) {
+		if (!good()) return;
+		if (!at || length > Longest || count == Most) return fail("a change does not fit");
+		auto &change = list[count++];
+		change.at = static_cast<uint8_t *>(at);
+		change.length = static_cast<uint8_t>(length);
+		lilu_os_memcpy(change.bytes, bytes, length);
+	}
+	template <typename T>
+	void put(void *at, T value) { write(at, &value, sizeof(T)); }
+
+	// Changes a few bytes of a function. They must be there once and only once within `reach` bytes.
+	template <size_t N>
+	void code(const char *symbol, size_t reach, const uint8_t (&from)[N], const uint8_t (&to)[N]) {
+		auto at = find(symbol);
+		if (!at) return;
+		uint8_t *place {nullptr};
+		for (size_t i = 0; i + N <= reach; i++) {
+			if (memcmp(at + i, from, N) != 0) continue;
+			if (place) return fail(symbol);
+			place = at + i;
+		}
+		if (!place) return fail(symbol);
+		write(place, to, N);
+	}
+
+	// A place in a part of the driver that has no names. -1 stands for any byte. It must be there once and only once.
+	template <size_t N>
+	uint8_t *only(const int16_t (&pattern)[N], uint8_t *from, size_t size, const char *why) {
+		if (!good()) return nullptr;
+		uint8_t *place {nullptr};
+		for (size_t i = 0; i + N <= size; i++) {
+			size_t same = 0;
+			while (same < N && (pattern[same] < 0 || pattern[same] == from[i + same])) same++;
+			if (same < N) continue;
+			if (place) { fail(why); return nullptr; }
+			place = from + i;
+		}
+		if (!place) fail(why);
+		return place;
+	}
+
+	bool any() const { return count != 0; }
+	bool apply() {
+		if (!good()) return false;
+		if (!count) return true;
+		if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) {
+			fail("the memory stays closed");
+			return false;
+		}
+		for (size_t i = 0; i < count; i++)
+			lilu_os_memcpy(list[i].at, list[i].bytes, list[i].length);
+		MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+		SYSLOG("radeon", "%lu changes made", count);
+		return true;
+	}
+};
+
+// The security processor starts the card with these four parts. Apple's driver asks this function for each of them
+// before it takes its own copy, and Apple's answer is always "there is none".
+static uint32_t (*orgGetExternalFirmware)(void *, void *, const char *);
+static uint32_t getExternalFirmware(void *context, void *to, const char *name) {
+	if (to && name) {
+		for (size_t i = 0; i < SecurityParts; i++) {
+			auto &part = state.chip->security[i];
+			if (strcmp(name, part.name) != 0) continue;
+			lilu_os_memcpy(to, part.data, part.size);
+			SYSLOG("radeon", "%s goes to the card", name);
+			return 0;
+		}
+	}
+	return orgGetExternalFirmware(context, to, name);
+}
+
+// `_gc_10_3_4_…`: Apple's entry for one part of the graphics firmware.
+struct GraphicsEntry {
+	const char *version;
+	uint32_t feature, size;
+	uint64_t kept[2];
+	const uint8_t *data;
+	uint64_t more[2];
+};
+static_assert(sizeof(GraphicsEntry) == 56, "Apple's entry has 56 bytes");
+
+// `_smu_11_0_7_ucode`: the same for the power firmware.
+struct PowerEntry { uint32_t version, size; const uint8_t *data; };
+static_assert(sizeof(PowerEntry) == 16, "Apple's entry has 16 bytes");
+
+// A row of `_DeviceCapabilityTbl`: which blocks a chip has.
+struct ChipRow {
+	uint64_t family, revision, device, stepping, board;
+	const void *blocks, *fewBlocks, *attributes, *startValues, *doorbells;
+};
+static_assert(sizeof(ChipRow) == 80, "Apple's row has 80 bytes");
+
+struct CapabilityRow {
+	uint32_t family, device, stepping, revision, board, zero;
+	const void *capabilities, *skeleton;
+};
+static_assert(sizeof(CapabilityRow) == 40, "Apple's row has 40 bytes");
+
+struct StartValues { uint64_t block; const StartValue *values; uint64_t end[2]; };
+static StartValues graphicsStartValues {0xb, nullptr, {0, 0}};
+
+// One entry of a list like `_swipInfoNavi23`: a block of the chip, how many of it there are, and where.
+struct Block { uint64_t number, count; const void *map; };
+static_assert(sizeof(Block) == 24, "Apple's entry has 24 bytes");
+static constexpr size_t Blocks = 20;
+static Block smallBlocks[Blocks];
+enum : uint64_t { FirstBlock = 3, CopyBlock = 2, VideoBlock = 9, PictureBlock = 15 };
+
+// Where an instruction points to that names its goal by the distance. `at` is the place of that distance.
+static uint8_t *goal(uint8_t *at) {
+	int32_t distance;
+	lilu_os_memcpy(&distance, at, sizeof(distance));
+	return at + sizeof(distance) + distance;
+}
+
+// Rows for the card in Apple's two lists of chips, where it has none.
+static void rows(Changes &changes, const Chip &chip) {
+	constexpr size_t Rows = 269, CapabilityRows = 507;
+	bool big = chip.number == 21;
+	auto chipRows = reinterpret_cast<ChipRow *>(changes.find("_DeviceCapabilityTbl"));
+	auto capabilityRows = reinterpret_cast<CapabilityRow *>(changes.find("__ZL20CAIL_ASIC_CAPS_TABLE"));
+	auto blocks = reinterpret_cast<const Block *>(changes.find(big ? "_swipInfoNavi21" : "_swipInfoNavi23"));
+	auto capability = changes.find(big ? "__ZL23CAIL_DDI_CAPS_NAVI21_A0" : "__ZL23CAIL_DDI_CAPS_NAVI23_A0");
+	auto twoLists = reinterpret_cast<const void **>(changes.find(big ? "_navi21GoldenRegisterSettings" : "_navi23GoldenRegisterSettings"));
+	if (!changes.good()) return;
+
+	const ChipRow *like {nullptr};
+	ChipRow *free[2] {};
+	size_t freeCount {0};
+	bool known {false};
+	for (size_t i = 0; i < Rows; i++) {
+		auto &row = chipRows[i];
+		if (row.family == Family && row.blocks == blocks && row.startValues == twoLists && !like) like = &row;
+		if (row.family == Family && row.device == state.device && (row.board == state.board || row.board == AnyRevision)) known = true;
+		if (chip.parts && row.family == Family && row.revision == chip.revision) return changes.fail("macOS knows this card itself");
+		if (row.family != Family && row.family != 0 && freeCount < 2) free[freeCount++] = &row;   // cards that this library is never used for
+	}
+	const CapabilityRow *likeCapability {nullptr};
+	CapabilityRow *freeCapability[2] {};
+	size_t freeCapabilities {0};
+	bool knownCapability {false};
+	for (size_t i = 0; i < CapabilityRows; i++) {
+		auto &row = capabilityRows[i];
+		if (row.family == Family && row.capabilities == capability && !likeCapability) likeCapability = &row;
+		if (row.family == Family && row.device == state.device && (row.board == state.board || row.board == AnyBoard)) knownCapability = true;
+		if (row.family != Family && row.family != 0 && freeCapabilities < 2) freeCapability[freeCapabilities++] = &row;
+	}
+	if (!like || freeCount < 2 || !likeCapability || freeCapabilities < 2) return changes.fail("the lists of chips are different");
+	if (state.apple && known) return;   // Apple's own card, complete
+
+	// Navi 21 was made in two steps, which have numbers of their own.
+	for (uint32_t step = 0; step < (big ? 2 : 1); step++) {
+		if (!known) {
+			ChipRow row = *like;
+			row.revision = chip.revision + step;
+			row.device = state.device;
+			row.stepping = big ? step : AnyRevision;
+			row.board = AnyRevision;
+			if (chip.small) row.blocks = smallBlocks;
+			changes.put(free[step], row);
+		}
+		if (!knownCapability) {
+			CapabilityRow row = *likeCapability;
+			row.device = state.device;
+			row.revision = chip.revision + step;
+			row.stepping = step;
+			row.board = AnyBoard;
+			changes.put(freeCapability[step], row);
+		}
+	}
+	if (chip.startValues) {
+		graphicsStartValues.values = chip.startValues;
+		changes.put(twoLists + 1, static_cast<const void *>(&graphicsStartValues));
+	}
+
+	// The small chip: one copy engine, and no video. AMD's chip can play video, but not record it, and Apple's driver
+	// only knows blocks that do both.
+	if (chip.small) {
+		size_t used = 0, video = 0, copy = 0;
+		bool end = false;
+		for (size_t i = 0; i < Blocks && !end; i++) {
+			auto block = blocks[i];
+			end = block.number == 0;
+			if (block.number == VideoBlock || block.number == PictureBlock) { video++; continue; }
+			if (block.number == CopyBlock && block.count == 2) { copy++; block.count = 1; }
+			smallBlocks[used++] = block;
+		}
+		if (blocks[0].number != FirstBlock || !end || video != 2 || copy != 1) return changes.fail("the list of blocks is different");
+	}
+}
+
+// The kind of card, which decides about the video firmware.
+static void kind(Changes &changes, const Chip &chip) {
+	constexpr size_t Kinds = 84;
+	struct Kind { uint32_t device, kind; };
+	auto kinds = reinterpret_cast<Kind *>(changes.find("__ZL15deviceTypeTable"));
+	if (!kinds) return;
+	Kind *mine {nullptr}, *free {nullptr};
+	for (size_t i = 0; i < Kinds; i++) {
+		if (kinds[i].device == state.device) mine = &kinds[i];
+		if (kinds[i].kind == 7) free = &kinds[i];   // Navi 22, which gets nothing from Apple
+	}
+	if (mine && mine->kind == chip.kind) return;
+	if (!mine) mine = free;
+	if (!mine || mine->kind != 7) return changes.fail("the kinds of cards are different");
+	changes.put(mine, Kind {state.device, chip.kind});
+}
+
+// AMD's firmware for the 3D part: Apple's entries of 10.3.4 (Navi 23) show it, and are taken for this chip.
+static void graphicsFirmware(Changes &changes, const Chip &chip) {
+	bool oneEngine = true;
+	for (size_t i = 0; i < chip.partCount; i++) {
+		auto &part = chip.parts[i];
+		if (!strcmp(part.name, "smc")) continue;
+		if (!strcmp(part.name, "se1_tap_delays")) oneEngine = false;
+		char symbol[64];
+		snprintf(symbol, sizeof(symbol), "_gc_10_3_4_%s", part.name);
+		auto entry = reinterpret_cast<GraphicsEntry *>(changes.find(symbol));
+		if (!entry) return;
+		if (entry->size == 0 || entry->size > 0x80000 || !entry->version || entry->version[0] != '#') return changes.fail("a firmware entry is different");
+		GraphicsEntry ours = *entry;
+		ours.data = part.data;
+		ours.size = part.size;
+		if (part.versioned) {
+			ours.version = part.version;
+			ours.feature = part.feature;
+		}
+		changes.put(entry, ours);
+	}
+	static const uint8_t is1034[] {0x3d, 0x04, 0x03, 0x0a, 0x00};   // cmp eax, 0xa0304
+	uint8_t isOurs[] {0x3d, static_cast<uint8_t>(chip.graphics), 0x03, 0x0a, 0x00};
+	changes.code("_gc_set_fw_entry_info", 0x200, is1034, isOurs);
+
+	// AMD publishes no `rlcp_ucode`, and Linux starts the card without it: its place in the list gets "nothing here",
+	// as two other places have it. So does the second shader engine of a chip that has only one.
+	// The list of jumps stands right after the function: 19 of them, part 12 is `rlcp_ucode`, part 18 the second engine.
+	auto choose = changes.find("_gc_10_3_4_get_fw_constants");
+	if (!choose) return;
+	static const uint8_t jump[] {0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0};   // movsxd rax, [rcx+rax*4]; add rax, rcx; jmp rax
+	int32_t *jumps {nullptr};
+	for (size_t i = 7; i < 0x100 && !jumps; i++) {
+		if (memcmp(choose + i, jump, sizeof(jump)) != 0) continue;
+		if (choose[i - 7] != 0x48 || choose[i - 6] != 0x8d || choose[i - 5] != 0x0d) break;   // lea rcx, [rip + …]
+		auto list = goal(choose + i - 4);
+		if (list > choose + i && list + 19 * sizeof(int32_t) <= choose + 0x400) jumps = reinterpret_cast<int32_t *>(list);
+	}
+	if (!jumps || jumps[8] != jumps[11] || jumps[12] == jumps[8] || jumps[18] == jumps[8]) return changes.fail("the list of firmware parts is different");
+	changes.put(&jumps[12], jumps[8]);
+	if (oneEngine) changes.put(&jumps[18], jumps[8]);
+}
+
+// Power control: Apple already runs these chips like Navi 21, only with the other firmware.
+static void powerFirmware(Changes &changes, const Chip &chip) {
+	auto power = reinterpret_cast<PowerEntry *>(changes.find("_smu_11_0_7_ucode"));
+	if (!power) return;
+	const Part *mine {nullptr};
+	for (size_t i = 0; i < chip.partCount; i++)
+		if (!strcmp(chip.parts[i].name, "smc")) mine = &chip.parts[i];
+	if (!mine || power->size != mine->size || !power->data) return changes.fail("the power firmware has another size");
+	changes.put(power, PowerEntry {mine->number, mine->size, mine->data});
+	// It also names another number for the same interface, so that this comparison would stop the card.
+	static const uint8_t mustBe40[] {0x83, 0xfe, 0x40, 0x75, 0xa7}, maybe[] {0x83, 0xfe, 0x40, 0x90, 0x90};   // cmp esi, 0x40; jne
+	changes.code("_smu_11_0_7_check_fw_version", 0xa0, mustBe40, maybe);
+	if (!chip.small) return;
+
+	// Navi 24 has a longer table of power settings (`PPTable_beige_goby_t`): 0x760 bytes in place of 0x684. The part about
+	// the board, with its voltage regulators, begins at 0x61c in place of 0x540. It is the same 0x124 bytes for both, so
+	// they are copied in one piece, as Linux does it, and the rest of Apple's function is left out.
+	static const uint8_t length[] {0x48, 0xc7, 0x40, 0x78, 0x84, 0x06, 0x00, 0x00}, longer[] {0x48, 0xc7, 0x40, 0x78, 0x60, 0x07, 0x00, 0x00};
+	changes.code("_smu_11_0_7_core_initialize_smc_tables", 0x40, length, longer);
+	static const int16_t copy[] {0x0f, 0x85, -1, -1, 0x00, 0x00,          // jne to the end
+		0x49, 0x8d, 0xbe, 0x62, 0x08, 0x00, 0x00,                         // lea rdi, [r14 + 0x862]: 0x322 + 0x540
+		0x48, 0x8d, 0x9d, 0xc4, 0xfe, 0xff, 0xff,                         // lea rbx, the board's data
+		0xba, 0x80, 0x00, 0x00, 0x00, 0x48, 0x89, 0xde,                   // mov edx, 0x80; mov rsi, rbx
+		0xe8, -1, -1, -1, -1, 0x8a, 0x83, 0x80, 0x00, 0x00, 0x00};        // call memcpy; the next single byte
+	auto board = changes.find("_smu_11_0_7_append_vbios_pptable");
+	if (!board) return;
+	auto at = changes.only(copy, board, 0xc0, "the code for the board's power settings is different");
+	if (!at) return;
+	changes.put<uint32_t>(at + 9, 0x322 + 0x61c);
+	changes.put<uint32_t>(at + 21, 0x124);
+	auto after = at + 33;
+	uint8_t leave[] {0xe9, 0, 0, 0, 0, 0x90};   // jmp to the end
+	auto distance = static_cast<int32_t>(goal(at + 2) - (after + 5));
+	lilu_os_memcpy(leave + 1, &distance, sizeof(distance));
+	changes.write(after, leave, sizeof(leave));
+}
+
+static void library(Changes &changes) {
+	auto &chip = *state.chip;
+	rows(changes, chip);
+	if (!state.apple) kind(changes, chip);
+	if (!chip.parts) return;
+	graphicsFirmware(changes, chip);
+	powerFirmware(changes, chip);
+}
+
+// The 3D driver goes on calling every one of these chips Navi 23. This number only reaches its memory layout, which is the
+// same for the whole series, and Apple's Metal, which has settings for Navi 21 and 23 and stops at any other number.
+// The small chip lacks a second copy engine and the video part.
+static void graphics(Changes &changes) {
+	// Do not make them: after the first copy engine, the function is done. (test r14, r14; je; mov edi, 0x248 becomes
+	// mov al, 1; jmp to the end.)
+	static const uint8_t second[] {0x4c, 0x89, 0xb3, 0xb8, 0x03, 0x00, 0x00, 0x4d, 0x85, 0xf6, 0x74, 0x45, 0xbf, 0x48, 0x02, 0x00, 0x00};
+	static const uint8_t done[] {0x4c, 0x89, 0xb3, 0xb8, 0x03, 0x00, 0x00, 0x4d, 0x85, 0xf6, 0x74, 0x45, 0xb0, 0x01, 0xeb, 0x43, 0x90};
+	auto make = changes.find("__ZN32AMDRadeonX6000_AMDNavi23Hardware17allocateHWEnginesEv");
+	static const uint8_t end[] {0x31, 0xc0, 0x5b, 0x41, 0x5e, 0x5d, 0xc3};   // xor eax, eax; pop rbx; …
+	if (make && memcmp(make + 0x91, end, sizeof(end)) != 0) changes.fail("the way to make engines is different");
+	if (make && memcmp(make + 0x40, second, sizeof(second)) != 0) changes.fail("the way to make engines is different");
+	if (make) changes.write(make + 0x40, done, sizeof(done));
+	// Start one of them, not two: lea r14, [rax*2 + 2].
+	static const uint8_t two[] {0x4c, 0x8d, 0x34, 0x45, 0x02, 0x00, 0x00, 0x00}, one[] {0x4c, 0x8d, 0x34, 0x45, 0x01, 0x00, 0x00, 0x00};
+	changes.code("__ZN26AMDRadeonX6000_AMDHardware14startHWEnginesEv", 0x40, two, one);
+	// Work for a copy engine goes to one of the two in turn; here always to the first. (and esi, ebx; inc esi)
+	static const uint8_t inTurn[] {0x21, 0xde, 0xff, 0xc6}, first[] {0x31, 0xf6, 0xff, 0xc6};
+	changes.code("__ZN28AMDRadeonX6000_AMDRTHardware12getHWChannelE18_eAMD_CHANNEL_TYPE11SS_PRIORITYj", 0x70, inTurn, first);
+}
+
+static void display(Changes &changes, uint8_t *start, size_t size) {
+	auto &chip = *state.chip;
+	static const uint8_t navi23[] {0xb8, 0x3c, 0x00, 0x00, 0x00};   // mov eax, 0x3c
+	uint8_t mine[] {0xb8, static_cast<uint8_t>(chip.revision), 0x00, 0x00, 0x00};
+	changes.code("__ZNK32AMDRadeonX6000_AmdAsicInfoNavi2327getEnumeratedRevisionNumberEv", 0xb, navi23, mine);
+	if (!chip.small) return;
+
+	// The display part of Navi 24 (3.0.3) is the one of Navi 23 (3.0.2) with two of everything in place of five.
+	// First, the places that ask "is it 0x3c to 0x45?" also take 0x46.
+	const char *why = "the display code is different";
+	static const int16_t version[] {0x83, 0xc0, 0xc4, 0x83, 0xf8, 0x0a, 0xb8, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x43, 0xc1};
+	static const int16_t clocks[] {0x83, 0xc1, 0xc4, 0x83, 0xf9, 0x0a, 0x0f, 0x83, -1, -1, -1, -1, 0x41, 0x8b, 0x85, 0xa8, 0x02, 0x00, 0x00};
+	static const int16_t controller[] {0x83, 0xc0, 0xc4, 0x31, 0xc9, 0x83, 0xf8, 0x0a, 0x83, 0xd1, 0x03};
+	static const int16_t memory[] {0x83, 0xc0, 0xd8, 0x83, 0xf8, 0x1d, 0x77, 0x08};
+	if (auto at = changes.only(version, start, size, why)) changes.put<uint8_t>(at + 5, 0x14);
+	if (auto at = changes.only(clocks, start, size, why)) changes.put<uint8_t>(at + 5, 0x14);
+	if (auto at = changes.only(controller, start, size, why)) changes.put<uint8_t>(at + 7, 0x14);
+	if (auto at = changes.only(memory, start, size, why)) changes.put<uint8_t>(at + 5, 0x27);
+
+	// Then the numbers: how many screens, pipes, encoders and so on this chip has.
+	static const int16_t pool[] {0x48, 0x8d, 0x0d, -1, -1, -1, -1, 0x49, 0x89, 0x8d, 0x68, 0x04, 0x00, 0x00,   // the list of numbers
+		0x48, 0x8d, 0x0d, -1, -1, -1, -1, 0x49, 0x89, 0x8d, 0x60, 0x04, 0x00, 0x00,
+		0x48, 0xb9, 0x05, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x49, 0x89, 0x8d, 0xa8, 0x02, 0x00, 0x00,   // pipes
+		0x41, 0xc7, 0x85, 0x78, 0x03, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00};                                     // mixers
+	auto at = changes.only(pool, start, size, why);
+	if (!at) return;
+	static const uint32_t five[] {5, 5, 5, 5, 5, 0, 1, 5, 16, 5, 0, 1, 2, 0}, two[] {2, 2, 2, 2, 2, 0, 1, 2, 16, 2, 0, 1, 1, 0};
+	auto numbers = goal(at + 3);
+	if (memcmp(numbers, five, sizeof(five)) != 0) return changes.fail(why);
+	changes.write(numbers, two, sizeof(two));
+	changes.put<uint32_t>(at + 30, 2);
+	changes.put<uint32_t>(at + 52, 2);
+	static const int16_t sources[] {0x41, 0xc7, 0x85, 0xc0, 0x03, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00};   // clock sources
+	if (auto place = changes.only(sources, at, 0x600, why)) changes.put<uint32_t>(place + 7, 2);
+	// The table of limits for the calculation of bandwidth: two units that compress, and never four pipes for one screen.
+	static const int16_t limits[] {0x48, 0x8d, 0x35, -1, -1, -1, -1, 0x48, 0x8d, 0x15, -1, -1, -1, -1, 0xb9, 0x05, 0x00, 0x00, 0x00, 0xe8};
+	auto place = changes.only(limits, at, 0x600, why);
+	if (!place) return;
+	auto table = goal(place + 10);
+	uint32_t units, together;
+	lilu_os_memcpy(&units, table + 0x1c, sizeof(units));
+	lilu_os_memcpy(&together, table + 0x104, sizeof(together));
+	if (units != 5 || together != 0x101) return changes.fail(why);
+	changes.put<uint32_t>(table + 0x1c, 2);
+	changes.put<uint8_t>(table + 0x104, 0);
+
+	// This chip can't switch single parts of the display off, and has no registers for it. Linux gives it four empty
+	// functions. Here all four become the `ret` at the end of the function that sets them.
+	static const int16_t gates[] {0x48, 0x8d, 0x0d, -1, -1, -1, -1, 0x48, 0x89, 0x88, 0xe8, 0x00, 0x00, 0x00,
+		0x48, 0x8d, 0x0d, -1, -1, -1, -1, 0x48, 0x89, 0x88, 0xf0, 0x00, 0x00, 0x00,
+		0x48, 0x8d, 0x0d, -1, -1, -1, -1, 0x48, 0x89, 0x88, 0xf8, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x08, 0x5b, 0x5d, 0xc3};
+	static const uint8_t empty[] {0x48, 0x8d, 0x0d, 0x29, 0x00, 0x00, 0x00,                           // lea rcx, the last byte
+		0x48, 0x89, 0x88, 0xe0, 0x00, 0x00, 0x00, 0x48, 0x89, 0x88, 0xe8, 0x00, 0x00, 0x00,
+		0x48, 0x89, 0x88, 0xf0, 0x00, 0x00, 0x00, 0x48, 0x89, 0x88, 0xf8, 0x00, 0x00, 0x00,
+		0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+	static_assert(arrsize(gates) == sizeof(empty) + 7 && 7 + 0x29 == arrsize(gates) - 1, "the goal is the last byte");
+	if (auto gate = changes.only(gates, start, size, why)) changes.write(gate, empty, sizeof(empty));
+}
+
+// macOS leaves the screens of a card black if the Mac model that the PC gives has another card. It looks the model up by the
+// name "board-id". With another name it finds none, and leaves the card alone. WhateverGreen can do the same first.
+static void policy(Changes &changes, uint8_t *start, size_t size) {
+	static const int16_t name[] {'D', 'e', 'f', 'a', 'u', 'l', 't', 0, 'b', 'o', 'a', 'r', 'd', '-', 'i', -1, 0, 'n', 'o', 'n', 'e', 0};
+	auto at = changes.only(name, start, size, "the board check is different");
+	if (!at || at[15] == 'x') return;
+	if (at[15] != 'd') return changes.fail("the board check is different");
+	changes.put<uint8_t>(at + 15, 'x');
+}
+
+static void loaded(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t start, size_t size) {
+	for (size_t which = 0; which < Kexts; which++) {
+		if (kexts[which].loadIndex != index) continue;
+		Changes changes(patcher, index, start);
+		auto text = reinterpret_cast<uint8_t *>(start);
+		if (which == Library) library(changes);
+		if (which == Graphics) graphics(changes);
+		if (which == Display) display(changes, text, size);
+		if (which == Policy) policy(changes, text, size);
+		if (which == Library && state.chip->parts && changes.good()) {
+			KernelPatcher::RouteRequest request {"_psp_get_external_fw", getExternalFirmware, orgGetExternalFirmware};
+			if (!patcher.routeMultiple(index, &request, 1, start, size)) {
+				patcher.clearError();
+				changes.fail("the way for the security firmware is closed");
+			}
+		}
+		changes.apply();
+		state.kexts[which] = !changes.good() ? changes.fault : changes.any() ? "ready" : "nothing to do";
+		SYSLOG("radeon", "%s: %s", kexts[which].id, state.kexts[which]);
+		tell();
+		return;
+	}
+}
+
+static const Card *known(uint32_t device) {
+	for (auto &card : series)
+		if (card.device == device) return &card;
+	return nullptr;
+}
+static void choose(const Card &card, uint32_t board) {
+	for (auto &chip : chips)
+		if (chip.number == card.chip) state.chip = &chip;
+	state.device = card.device;
+	state.board = board;
+	state.apple = card.apple;
+	state.card = state.chip->name;
+}
+
+// Looks for the card. Without one, Apple's drivers are left alone and nothing is offered to macOS.
+static void look(void *, KernelPatcher &) {
+	const Card *mine {nullptr};
+	IORegistryEntry *entry {nullptr};
+	bool navi {false}, mixed {false};
+	state.card = "there is no Radeon RX 6000";
+	if (auto info = DeviceInfo::create()) {
+		for (size_t i = 0; i < info->videoExternal.size(); i++) {
+			auto &video = info->videoExternal[i];
+			if (video.vendor != WIOKit::VendorID::ATIAMD) continue;
+			// What the card says itself, and not what a startup file may claim.
+			auto device = WIOKit::readPCIConfigValue(video.video, WIOKit::kIOPCIConfigDeviceID);
+			if (device >= 0x7310 && device <= 0x736f) navi = true;   // RX 5000: macOS runs it, but for the board check
+			auto card = known(device);
+			if (!card) continue;
+			navi = true;
+			if (!mine) {
+				mine = card;
+				entry = video.video;
+				choose(*card, WIOKit::readPCIConfigValue(video.video, WIOKit::kIOPCIConfigRevisionID));
+			} else if (card != mine) {
+				mixed = true;
+			}
+		}
+		// The changes are for one kind of card, and another one could stop working with them.
+		if (mixed) {
+			mine = nullptr;
+			state.chip = nullptr;
+			state.card = "there are two different RX 6000 cards";
+		}
+		if (mine && !mine->apple) {
+			entry->setProperty("HackbookRadeon", kOSBooleanTrue);
+			if (auto nub = OSDynamicCast(IOService, entry)) nub->registerService();
+		}
+		DeviceInfo::deleter(info);
+	}
+	if (!navi && trial()) {
+		// For a macOS without the card: makes the changes when `askForDrivers` has loaded Apple's drivers. Offers nothing.
+		mine = known(trial());
+		if (mine) {
+			choose(*mine, 0);
+			navi = true;
+			SYSLOG("radeon", "trial for %x", state.device);
+		}
+	}
+	bool needed[Kexts] {};
+	needed[Library] = mine;
+	needed[Graphics] = mine && state.chip->small;
+	needed[Display] = mine && state.chip->parts;
+	needed[Policy] = navi;
+	for (size_t which = 0; which < Kexts; which++) {
+		if (needed[which]) continue;
+		kexts[which].switchOff();
+		state.kexts[which] = "not needed";
+	}
+	SYSLOG("radeon", "card: %s %x", state.card, state.device);
+	tell();
+}
+
+static const char *off[] {"-radeonoff"};
+static const char *debug[] {"-radeondbg"};
+static const char *beta[] {"-radeonbeta"};
+
+PluginConfiguration ADDPR(config) {
+	xStringify(PRODUCT_NAME),
+	parseModuleVersion(xStringify(MODULE_VERSION)),
+	LiluAPI::AllowNormal,
+	off, arrsize(off),
+	debug, arrsize(debug),
+	beta, arrsize(beta),
+	KernelVersion::Sequoia,
+	KernelVersion::Sequoia,
+	[]() {
+		lilu.onPatcherLoadForce(look);
+		lilu.onKextLoadForce(kexts, Kexts, loaded);
+	}
+};
