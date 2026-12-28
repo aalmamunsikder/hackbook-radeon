@@ -11,12 +11,12 @@ It adds the missing chips to Apple's own Radeon drivers while macOS starts, so a
 | Chip | Cards | State |
 |---|---|---|
 | Navi 24 | RX 6300, 6400, 6500, 6500 XT, Pro W6300, W6400 | written, needs a tester. No video acceleration yet, two screens at most |
-| Navi 22 | RX 6700, 6700 XT, 6750 XT, 6750 GRE 12GB | written, needs a tester |
-| Navi 23 | RX 6650 XT, 6600 LE, 6750 GRE 10GB | written, needs a tester |
+| Navi 22 | RX 6700, 6700 XT, 6750 XT, 6750 GRE 10GB/12GB | written, needs a tester |
+| Navi 23 | RX 6650 XT, 6600 LE | written, needs a tester |
 | Navi 21 | RX 6950 XT, RX 6900 XT with the number 73AF, Pro V620 | written, needs a tester |
 
 The versions for laptops are in the list too, but the built-in screen is often connected to the graphics of the processor.
-Cards that macOS runs by itself (RX 6600, 6600 XT, 6800, 6800 XT, most 6900 XT) only get the board check switched off, so `agdpmod=pikera` isn't needed.
+Cards that macOS runs by itself (RX 6600, 6600 XT, 6800, 6800 XT, most 6900 XT) only get the board check switched off, so `agdpmod=pikera` isn't needed. With the Mac model MacPro7,1 it stays as it is: Apple's check doesn't know that model.
 
 macOS: only Sequoia so far, checked with 15.8.5. On any other version the driver does nothing.
 

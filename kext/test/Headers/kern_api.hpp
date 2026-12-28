@@ -91,8 +91,12 @@ inline uint32_t trialArgument {0};
 inline bool PE_parse_boot_argn(const char *, void *to, int) { if (trialArgument) memcpy(to, &trialArgument, 4); return trialArgument != 0; }
 enum class KernelVersion { Sequoia = 24 };
 constexpr size_t parseModuleVersion(const char *) { return 0; }
+struct BaseDeviceInfo {
+	const char *boardIdentifier {"Mac-CFF7D910A743CAAF"};
+	static BaseDeviceInfo &get() { static BaseDeviceInfo info; return info; }
+};
 struct LiluAPI {
-	enum { AllowNormal = 1 };
+	enum { AllowNormal = 1, AllowInstallerRecovery = 2, AllowSafeMode = 4 };
 	template <typename T> void onPatcherLoadForce(T) {}
 	template <typename A, typename B> void onKextLoadForce(A, size_t, B) {}
 };

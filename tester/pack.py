@@ -11,7 +11,7 @@ SAME = {"Lilu.kext/Contents/MacOS/Lilu": 527456, "BOOTx64.efi": 24576}
 NAMES = {
     "73a1": "Radeon Pro V620", "73ae": "Radeon Pro V620", "73a5": "Radeon RX 6950 XT", "73af": "Radeon RX 6900 XT (73AF)",
     "73a2": "Radeon Pro W6900X", "73a3": "Radeon Pro W6800", "73ab": "Radeon Pro W6800X", "73bf": "Radeon RX 6800, 6800 XT or 6900 XT",
-    "73df": "Radeon RX 6700, 6700 XT or 6750 XT", "73ef": "Radeon RX 6650 XT", "73e1": "Radeon Pro W6600M", "73e3": "Radeon Pro W6600",
+    "73df": "Radeon RX 6700, 6700 XT, 6750 XT or 6750 GRE 12GB", "73ef": "Radeon RX 6650 XT", "73e1": "Radeon Pro W6600M", "73e3": "Radeon Pro W6600",
     "73e0": "Radeon RX 6600M", "73ff": "Radeon RX 6600 or 6600 XT", "7421": "Radeon Pro W6500M", "7422": "Radeon Pro W6400",
     "7423": "Radeon Pro W6300", "7424": "Radeon RX 6300", "743f": "Radeon RX 6400, 6500 or 6500 XT",
 }
@@ -38,7 +38,8 @@ assert (files / "BOOTx64.efi").read_bytes().find(b"OpenCore") > 0
 series = re.search(r"static const Card series\[\] \{(.*?)\n\};", (root / "kext/driver.cpp").read_text(), re.S)[1]
 cards = re.findall(r"\{0x([0-9a-f]{4}), (\d+), (true|false)\}", series)
 assert len(cards) == 40
-(files / "cards.txt").write_text("".join(f"{n} {'apple' if own == 'true' else 'ours'} {NAMES.get(n, FAMILY[chip])}\n" for n, chip, own in cards))
+(files / "cards.txt").write_text("".join(f"{n} {'apple' if own == 'true' else 'ours'} {NAMES.get(n, FAMILY[chip])}\n" for n, chip, own in cards)
+    + "73ff-df ours Radeon RX 6750 GRE 10GB\n")   # Navi 22 with the number of a Navi 23
 (files / "version.txt").write_text(version + "\n")
 (files / "macos.txt").write_text(MACOS + "\n")
 shutil.copytree(here / "licences", files / "licences")

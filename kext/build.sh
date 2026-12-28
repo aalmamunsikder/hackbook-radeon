@@ -4,7 +4,7 @@
 # and MacKernelSDK and Lilu (sources) in target/tools/src. Nothing of this is installed on the system.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-tools=$PWD/target/tools; out=$PWD/target/kext; name=HackbookRadeon; version=0.2.0
+tools=$PWD/target/tools; out=$PWD/target/kext; name=HackbookRadeon; version=0.2.1
 cargo run -q --release -- pack "${1:-/lib/firmware/amdgpu}" "$out/firmware" 22 24
 flags=(-target x86_64-apple-macos11.0 -nostdinc -Os -mkernel -fno-builtin -fno-common -msoft-float -fvisibility=hidden
   -fno-stack-protector -fno-asynchronous-unwind-tables -Wall -Wextra -Wno-unused-parameter -Wno-inconsistent-missing-override

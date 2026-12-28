@@ -400,13 +400,15 @@ static void rows(Changes &changes, const Chip &chip) {
 	if (state.apple && known) return;   // Apple's own card, complete
 
 	// Navi 21 was made in two steps, which have numbers of their own.
+	// RX 6750 GRE 10GB shares 0x73ff with Navi 23, so keep its row tied to its own board revision.
+	bool exact = state.device == 0x73ff && chip.number == 22;
 	for (uint32_t step = 0; step < (big ? 2 : 1); step++) {
 		if (!known) {
 			ChipRow row = *like;
 			row.revision = chip.revision + step;
 			row.device = state.device;
 			row.stepping = big ? step : AnyRevision;
-			row.board = AnyRevision;
+			row.board = exact ? state.board : AnyRevision;
 			if (chip.small) row.blocks = smallBlocks;
 			changes.put(free[step], row);
 		}
@@ -415,7 +417,7 @@ static void rows(Changes &changes, const Chip &chip) {
 			row.device = state.device;
 			row.revision = chip.revision + step;
 			row.stepping = step;
-			row.board = AnyBoard;
+			row.board = exact ? state.board : AnyBoard;
 			changes.put(freeCapability[step], row);
 		}
 	}
@@ -628,7 +630,9 @@ static void display(Changes &changes, uint8_t *start, size_t size) {
 
 // macOS leaves the screens of a card black if the Mac model that the PC gives has another card. It looks the model up by the
 // name "board-id". With another name it finds none, and leaves the card alone. WhateverGreen can do the same first.
+// Apple's list does not have the MacPro7,1, so its board check finds nothing anyway and stays as it is.
 static void policy(Changes &changes, uint8_t *start, size_t size) {
+	if (strncmp("Mac-27AD2F918AE68F61", BaseDeviceInfo::get().boardIdentifier, 21) == 0) return;
 	static const int16_t name[] {'D', 'e', 'f', 'a', 'u', 'l', 't', 0, 'b', 'o', 'a', 'r', 'd', '-', 'i', -1, 0, 'n', 'o', 'n', 'e', 0};
 	auto at = changes.only(name, start, size, "the board check is different");
 	if (!at || at[15] == 'x') return;
@@ -660,7 +664,10 @@ static void loaded(void *, KernelPatcher &patcher, size_t index, mach_vm_address
 	}
 }
 
-static const Card *known(uint32_t device) {
+// RX 6750 GRE 10GB is Navi 22 silicon (36 CU, 160-bit bus) carrying device 0x73ff, revision 0xdf.
+static const Card navi22Gre {0x73ff, 22, false};
+static const Card *known(uint32_t device, uint32_t board = 0) {
+	if (device == 0x73ff && board == 0xdf) return &navi22Gre;
 	for (auto &card : series)
 		if (card.device == device) return &card;
 	return nullptr;
@@ -687,13 +694,14 @@ static void look(void *, KernelPatcher &) {
 			// What the card says itself, and not what a startup file may claim.
 			auto device = WIOKit::readPCIConfigValue(video.video, WIOKit::kIOPCIConfigDeviceID);
 			if (device >= 0x7310 && device <= 0x736f) navi = true;   // RX 5000: macOS runs it, but for the board check
-			auto card = known(device);
+			auto board = device == 0x73ff ? WIOKit::readPCIConfigValue(video.video, WIOKit::kIOPCIConfigRevisionID) : 0;
+			auto card = known(device, board);
 			if (!card) continue;
 			navi = true;
 			if (!mine) {
 				mine = card;
 				entry = video.video;
-				choose(*card, WIOKit::readPCIConfigValue(video.video, WIOKit::kIOPCIConfigRevisionID));
+				choose(*card, device == 0x73ff ? board : WIOKit::readPCIConfigValue(video.video, WIOKit::kIOPCIConfigRevisionID));
 			} else if (card != mine) {
 				mixed = true;
 			}
@@ -740,7 +748,7 @@ static const char *beta[] {"-radeonbeta"};
 PluginConfiguration ADDPR(config) {
 	xStringify(PRODUCT_NAME),
 	parseModuleVersion(xStringify(MODULE_VERSION)),
-	LiluAPI::AllowNormal,
+	LiluAPI::AllowNormal | LiluAPI::AllowInstallerRecovery | LiluAPI::AllowSafeMode,
 	off, arrsize(off),
 	debug, arrsize(debug),
 	beta, arrsize(beta),

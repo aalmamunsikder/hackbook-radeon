@@ -23,11 +23,12 @@ say "macOS $macos"
 [ "$macos" = "$(cat "$files/macos.txt")" ] || say "  The driver was checked with macOS $(cat "$files/macos.txt"). On yours it may decide to do nothing."
 
 # ---- the card: every AMD device whose number is on our list
+# The RX 6750 GRE 10GB has the number of the RX 6600 (73ff) but another chip. Only its version (df) tells them apart.
 # (RADEON_CARD and RADEON_ARGS are for our own trials in a PC without such a card.)
 found=$(ioreg -l -w0 -c IOPCIDevice | awk '
   function hex(s) { sub(/.*</,"",s); sub(/>.*/,"",s); return s }
-  function tell() { if (v ~ /^0210/ && d != "") print substr(d,3,2) substr(d,1,2); v = d = "" }
-  /\+-o / { tell() }  /"vendor-id" = </ { v = hex($0) }  /"device-id" = </ { d = hex($0) }  END { tell() }' | sort -u)
+  function tell() { if (v ~ /^0210/ && d != "") print substr(d,3,2) substr(d,1,2) (d ~ /^ff73/ && r ~ /^df/ ? "-df" : ""); v = d = r = "" }
+  /\+-o / { tell() }  /"vendor-id" = </ { v = hex($0) }  /"device-id" = </ { d = hex($0) }  /"revision-id" = </ { r = hex($0) }  END { tell() }' | sort -u)
 [ -z "$RADEON_CARD" ] || found=$RADEON_CARD
 card=""; name=""; kind=""
 for n in $found; do

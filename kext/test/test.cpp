@@ -463,11 +463,36 @@ int main(int, char **words) {
 	for (auto &card : series) {
 		auto &chip = chipOf(card);
 		for (uint32_t board : chip.parts ? std::vector<uint32_t> {0xc1} : std::vector<uint32_t> {0x00, 0xc0, 0xc1, 0xc7, 0xcb, 0xcf, 0xdf}) {
+			if (card.device == 0x73ff && board == 0xdf) continue;   // tested below as Navi 22
 			char title[120];
 			snprintf(title, sizeof(title), "A PC with the card %04x, version %02x: %s", card.device, board, chip.name);
 			story(title, [&] { chip.parts ? newChip(card, chip) : knownChip(card, chip, board); });
 		}
 	}
+	story("A PC with the card 73ff, version df: RX 6750 GRE 10GB (Navi 22)", [&] {
+		standInForCard();
+		uint32_t result;
+		auto listLike = graphicsList(4, result).size();
+		auto like = startSecurity(14);
+		auto likeGiven = given.size();
+		put({0x73ff}, 0xdf);
+		check(cards[0].registered && cards[0].properties["HackbookRadeon"] == "yes", "the card is offered to Apple's drivers");
+		load();
+		for (size_t i = 0; i < Kexts; i++) check(!strcmp(state.kexts[i], i == Graphics ? "not needed" : "ready"), kexts[i].id);
+		auto &chip = chipOf(navi22Gre);
+		check(accepted(navi22Gre, chip, 0xdf, 0), "Apple's library accepts 73ff rev df as Navi 22");
+		check(row(0x73ff, 0, 0xc1) && capabilities(0x73ff, 0x3c, 0xc1), "RX 6600 (73ff rev c1) stays Navi 23");
+		auto found = row(0x73ff, 0, 0xdf);
+		check(found && found->board == 0xdf && found->revision == 0x32, "its row is pinned to rev df and Navi 22");
+		if (!found) return;
+		auto lists = static_cast<const StartValues *const *>(found->startValues);
+		check(lists[1]->block == 0xb && lists[1]->values == chip.startValues, "it gets Navi 22 start values");
+		auto list = graphicsList(chip.graphics & 0xff, result);
+		check(!result && list.size() == listLike - 1, "it gets Navi 22 graphics firmware");
+		auto way = startSecurity(13);
+		check(way == like && given.size() == likeGiven, "security processor steps match RX 6600");
+		check(chipOfDisplay() == 0x32, "the display driver hears Navi 22 (0x32)");
+	});
 
 	auto before = memory();
 	for (auto &[title, numbers, navi] : std::vector<std::tuple<const char *, std::vector<uint32_t>, bool>> {
@@ -490,6 +515,15 @@ int main(int, char **words) {
 			load();
 			check(differences(before) > 0 && !strcmp(state.kexts[Library], "ready"), "the changes are made");
 		});
+	story("A MacPro7,1 keeps its native AGDP board check", [&] {
+		auto letter = boardCheck();
+		auto *orgBoard = BaseDeviceInfo::get().boardIdentifier;
+		BaseDeviceInfo::get().boardIdentifier = "Mac-27AD2F918AE68F61";
+		put({0x73bf}, 0xc1);
+		load();
+		BaseDeviceInfo::get().boardIdentifier = orgBoard;
+		check(*letter == 'd' && !strcmp(state.kexts[Policy], "nothing to do"), "board-id is left untouched on MacPro7,1");
+	});
 	story("A trial while a real card is there", [&] {
 		trialArgument = 0x743f;
 		put({0x73df});
