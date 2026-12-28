@@ -1,5 +1,5 @@
 //! The card as a PC sees it: its settings, its memory and its registers.
-use crate::{table, wire::{Device, Pc}};
+use crate::{life::{Life, FIRST, LAST, GRAPHICS, OTHERS}, rom, table, wire::{Device, Pc}, work};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
@@ -17,6 +17,10 @@ pub struct Card {
     pub memory: File,
     registers: HashMap<u32, u32>,
     place: u64,
+    rom: Vec<u8>,
+    rom_place: usize,
+    far: u32,
+    pub life: Life,
     log: Option<File>,
     /// Registers that were read and that this card knows nothing about.
     pub unknown: Vec<u32>,
@@ -27,8 +31,17 @@ impl Card {
         let memory = File::from(rustix::fs::memfd_create("radeon", rustix::fs::MemfdFlags::CLOEXEC)?);
         memory.set_len((MEMORY_MB as u64) << 20)?; // takes room only where something is written
         memory.write_all_at(&table::rx7600(), ((MEMORY_MB as u64) << 20) - (64 << 10))?;
-        let registers = HashMap::from([(0xde3, MEMORY_MB), (0x16061, 0x8000_0000)]);
-        Ok(Card { settings: settings(), memory, registers, place: 0, log, unknown: Vec::new() })
+        let mut registers = HashMap::from([(0xde3, MEMORY_MB), (0x16061, 0x8000_0000), (0x16063, 0x8000_0000)]);
+        registers.insert(0x53, 0x200); // its BIOS has run
+        registers.insert(0x263e, 0x0808_0243); // how its memory is spread: made up, the real value is still unknown
+        for place in [0x28d8, 0x1a86c] {
+            registers.insert(place, FIRST);
+            registers.insert(place + 1, LAST);
+        }
+        for hub in [&GRAPHICS, &OTHERS] {
+            registers.extend((0..18).map(|i| (hub.busy + i, 1))); // nobody else is changing addresses
+        }
+        Ok(Card { settings: settings(), memory, registers, place: 0, rom: rom::build(), rom_place: 0, far: 0, life: Life::default(), log, unknown: Vec::new() })
     }
 
     fn note(&mut self, what: &str, register: u32, value: u32) {
@@ -37,7 +50,26 @@ impl Card {
         }
     }
 
+    /// Something that the card itself has to say, for the log.
+    pub fn say(&mut self, what: &str) {
+        if let Some(log) = &mut self.log {
+            let _ = writeln!(log, "= {what}");
+        }
+    }
+    pub fn peek(&self, register: u32) -> u32 {
+        self.registers.get(&self.slot(register)).copied().unwrap_or(0)
+    }
+    pub fn poke(&mut self, register: u32, value: u32) {
+        self.registers.insert(self.slot(register), value);
+    }
+    /// Some registers exist once for each queue.
+    fn slot(&self, register: u32) -> u32 {
+        let choice = self.registers.get(&0xa900).copied().unwrap_or(0);
+        if work::banked(register) { register | (choice & 0xf | (choice >> 4 & 0x70)) << 24 } else { register }
+    }
+
     pub fn register(&mut self, register: u32) -> u32 {
+        self.catch_up();
         let value = match register {
             0 => self.place as u32 | 0x8000_0000,
             6 => (self.place >> 31) as u32,
@@ -46,7 +78,14 @@ impl Card {
                 let _ = self.memory.read_exact_at(&mut word, self.place);
                 return u32::from_le_bytes(word); // the memory is no register: not written down
             }
-            _ => match self.registers.get(&register) {
+            0x14 => self.far,
+            0x15 => return self.register(self.far / 4), // registers further out than the window reaches
+            0x168e5 => {
+                let word = self.rom.get(self.rom_place..self.rom_place + 4).map_or(!0, |word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+                self.rom_place += 4;
+                return word;
+            }
+            _ => match self.registers.get(&self.slot(register)) {
                 Some(&value) => value,
                 None => {
                     if !self.unknown.contains(&register) {
@@ -60,15 +99,21 @@ impl Card {
         value
     }
 
-    pub fn set_register(&mut self, register: u32, value: u32) {
+    pub fn set_register(&mut self, register: u32, value: u32, pc: &Pc) {
         match register {
             0 => self.place = self.place & !0x7fff_ffff | (value & 0x7fff_ffff) as u64,
             6 => self.place = self.place & 0x7fff_ffff | (value as u64) << 31,
             1 => drop(self.memory.write_all_at(&value.to_le_bytes(), self.place)),
+            0x14 => self.far = value,
+            0x15 => self.set_register(self.far / 4, value, pc),
+            0x168e4 => self.rom_place = value as usize,
             0xde3 | 0x16061 => self.note("write", register, value), // the card's own, nobody can change them
             _ => {
-                self.note("write", register, value);
-                self.registers.insert(register, value);
+                self.note(if self.life.working { "queue" } else { "write" }, register, value); // who writes: the PC, or an order in a queue
+                if !(0..18).any(|i| register == GRAPHICS.busy + i || register == OTHERS.busy + i) {
+                    self.poke(register, value);
+                }
+                self.react(register, value, pc);
             }
         }
     }
@@ -107,7 +152,7 @@ impl Device for Card {
         }
     }
 
-    fn write(&mut self, window: u32, at: u64, bytes: &[u8], _: &Pc) {
+    fn write(&mut self, window: u32, at: u64, bytes: &[u8], pc: &Pc) {
         if at.checked_add(bytes.len() as u64).is_none_or(|end| end > self.window(window)) {
             return;
         }
@@ -124,8 +169,12 @@ impl Device for Card {
             }
             5 if at % 4 == 0 && bytes.len().is_multiple_of(4) => {
                 for (i, word) in bytes.chunks(4).enumerate() {
-                    self.set_register((at / 4) as u32 + i as u32, u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+                    self.set_register((at / 4) as u32 + i as u32, u32::from_le_bytes([word[0], word[1], word[2], word[3]]), pc);
                 }
+            }
+            2 if bytes.len() <= 8 => {
+                let value = bytes.iter().rev().fold(0, |sum, &byte| sum << 8 | byte as u64);
+                self.ring((at / 4) as u32, value, pc);
             }
             _ => {}
         }

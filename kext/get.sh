@@ -9,11 +9,14 @@ conda=${CONDA_EXE:-$(command -v micromamba || command -v conda || echo "${CONDA:
 source_() { [ -d "$tools/src/$1" ] || git clone -q "https://github.com/acidanthera/$1.git" "$tools/src/$1"; git -C "$tools/src/$1" -c advice.detachedHead=false checkout -q "$2"; }
 source_ Lilu 05001c3997eb2d7f342ebf006068702732710e37
 source_ MacKernelSDK 3f750085caa17ec3a7880f11c11bf4f48cd6a164
-# AMD's firmware, unchanged
-while read -r sum name; do
-  [ -f "$tools/firmware/$name" ] || curl -fsSL --retry 3 -o "$tools/firmware/$name" "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/217ca6e4deac7617b421ec62bbb43c5c8a520a59/amdgpu/$name"
-  echo "$sum  $tools/firmware/$name" | sha256sum -c --quiet
-done < kext/firmware.sums
+# AMD's firmware, unchanged: for the RX 6000, and for the RX 7600
+mkdir -p "$tools/firmware7000"
+firmware() { while read -r sum name; do
+  [ -f "$1/$name" ] || curl -fsSL --retry 3 -o "$1/$name" "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/217ca6e4deac7617b421ec62bbb43c5c8a520a59/amdgpu/$name"
+  echo "$sum  $1/$name" | sha256sum -c --quiet
+done; }
+firmware "$tools/firmware" < kext/firmware.sums
+firmware "$tools/firmware7000" < mac/firmware.sums
 # official releases that go into the testers' package
 release() { [ -f "$tools/dl/$2" ] || curl -fsSL --retry 3 -o "$tools/dl/$2" "$1/$2"; echo "$3  $tools/dl/$2" | sha256sum -c --quiet; }
 release https://github.com/acidanthera/Lilu/releases/download/1.7.2 Lilu-1.7.2-RELEASE.zip 53967d7dcfaab01023a33df2e969a89522f13d6654a6a56ac4711b62dabf3ab8

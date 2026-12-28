@@ -17,6 +17,14 @@ const char *text(Answer answer) {
 		case Answer::NoTable: return "the card has no table of its parts";
 		case Answer::BadTable: return "the table of its parts is damaged";
 		case Answer::TooManyParts: return "the table has more parts than expected";
+		case Answer::WrongChip: return "not a chip that this driver can start";
+		case Answer::NoWindow: return "the PC sees too little of the card's memory";
+		case Answer::BadFirmware: return "a firmware file is missing or damaged";
+		case Answer::StillRunning: return "the card still runs from the time before: switch the PC off and on";
+		case Answer::TooLate: return "the card did not answer in time";
+		case Answer::Refused: return "the card refused an order";
+		case Answer::NoBoard: return "the card's BIOS has no values for its board";
+		case Answer::WrongResult: return "the card did the order, but the result is wrong";
 	}
 	return "?";
 }

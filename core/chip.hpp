@@ -42,7 +42,10 @@ struct Shape {
 	uint32_t units() const { return engines * arraysPerEngine * pairsPerArray * 2; }
 };
 
-enum class Answer { Ok, NoCard, NotStarted, NoMemory, NoTable, BadTable, TooManyParts };
+enum class Answer {
+	Ok, NoCard, NotStarted, NoMemory, NoTable, BadTable, TooManyParts,
+	WrongChip, NoWindow, BadFirmware, StillRunning, TooLate, Refused, NoBoard, WrongResult,   // these only come from Start
+};
 const char *text(Answer);
 
 struct Chip {

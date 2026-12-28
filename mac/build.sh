@@ -1,16 +1,29 @@
 #!/bin/bash
-# Builds HackbookRadeon7000.kext on Linux, with the tools that kext/get.sh fetches.
+# Builds HackbookRadeon7000.kext on Linux, with the tools and AMD's firmware that kext/get.sh fetches.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-tools=$PWD/target/tools; out=$PWD/target/mac; name=HackbookRadeon7000; id=io.github.gethackbook.radeon7000; version=0.0.1
+tools=$PWD/target/tools; out=$PWD/target/mac; name=HackbookRadeon7000; id=io.github.gethackbook.radeon7000; version=0.0.2
 mkdir -p "$out"; clang=$tools/mac/bin/clang; objects=()
 flags=(-target x86_64-apple-macos10.13 -nostdinc -Os -mkernel -fno-builtin -fno-common -msoft-float -fvisibility=hidden
   -fno-stack-protector -fno-asynchronous-unwind-tables -Wall -Wextra -Wno-unused-parameter -Wno-inconsistent-missing-override
   -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -isystem "$tools/src/MacKernelSDK/Headers")
-cxx=(-std=gnu++14 -fapple-kext -fno-exceptions -fno-rtti -fcheck-new -fno-use-cxa-atexit -mllvm -disable-atexit-based-global-dtor-lowering -Werror)
+cxx=(-std=gnu++14 -fapple-kext -fno-exceptions -fno-rtti -fcheck-new -fno-use-cxa-atexit -fno-sized-deallocation -mllvm -disable-atexit-based-global-dtor-lowering -Werror)
 build() { "$clang" "${flags[@]}" "${@:3}" -c "$1" -o "$out/$2.o"; objects+=("$out/$2.o"); }
 build core/chip.cpp chip "${cxx[@]}"
+build core/start.cpp start "${cxx[@]}"
 build mac/driver.cpp driver "${cxx[@]}"
+# AMD's firmware, one file after the other, in the order of FileName in core/start.hpp
+{
+  echo '.section __TEXT,__const'
+  for symbol in Begin Places; do echo ".globl _firmware$symbol"; echo ".private_extern _firmware$symbol"; done
+  echo '.p2align 4'; echo '_firmwareBegin:'; places=0; at=0
+  for file in psp_13_0_7_sos smu_13_0_7 sdma_6_0_2 gc_11_0_2_pfp gc_11_0_2_me gc_11_0_2_mec gc_11_0_2_mes_2 gc_11_0_2_mes1 gc_11_0_2_imu gc_11_0_2_rlc; do
+    echo ".incbin \"$tools/firmware7000/$file.bin\""
+    at=$((at + $(stat -c %s "$tools/firmware7000/$file.bin"))); places="$places, $at"
+  done
+  echo '.p2align 2'; echo '_firmwarePlaces:'; echo ".long $places"
+} > "$out/firmware.S"
+"$clang" -target x86_64-apple-macos10.13 -c "$out/firmware.S" -o "$out/firmware.o"; objects+=("$out/firmware.o")
 cat > "$out/info.c" <<C
 #include <mach/mach_types.h>
 extern kern_return_t _start(kmod_info_t *ki, void *data);
@@ -26,6 +39,7 @@ bundle=$out/$name.kext; rm -rf "$bundle"; mkdir -p "$bundle/Contents/MacOS"
   "${objects[@]}" -L"$tools/src/MacKernelSDK/Library/universal" -lkmodc++ -lkmod -o "$bundle/Contents/MacOS/$name" 2>&1 | grep -v 'directory not found' || true
 "$tools"/mac/bin/x86_64-apple-darwin*-strip -S "$bundle/Contents/MacOS/$name"
 sed "s/@name@/$name/g; s/@id@/$id/g; s/@version@/$version/g" mac/Info.plist > "$bundle/Contents/Info.plist"
+mkdir "$bundle/Contents/Resources"; cp kext/LICENSE-AMD.txt "$bundle/Contents/Resources/"
 if "$tools/mac/bin/llvm-nm" -u "$bundle/Contents/MacOS/$name" | grep -E '___cxa_atexit|__Unwind|___gxx|___stack_chk|dyld'; then
   echo "The driver asks for functions that macOS does not have for drivers." >&2; exit 1
 fi

@@ -28,7 +28,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/tools
-          key: tools-${{ hashFiles('kext/get.sh', 'kext/tools.lock', 'kext/firmware.sums') }}
+          key: tools-${{ hashFiles('kext/get.sh', 'kext/tools.lock', 'kext/firmware.sums', 'mac/firmware.sums') }}
       - name: Get the tools, AMD's firmware and the official releases
         run: kext/get.sh
       - name: Check the scripts
