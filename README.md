@@ -24,7 +24,7 @@ macOS: only Sequoia so far, checked with 15.8.5. On any other version the driver
 
 You need a desktop PC that starts macOS Sequoia with OpenCore, one of these cards, and an empty USB stick. The package makes a test stick from your own startup files. Your normal ones stay as they are, and the way back is to take the stick out.
 
-1. Get the package from [Releases](../../releases) and read **Read me first.pdf**. (If there is none yet, the first one is still being checked.)
+1. Get the package from [Releases](../../releases) and read **Read me first.pdf**.
 2. Make the stick, start with it, and make the report.
 3. Send the report as a [new issue](../../issues/new/choose). A black screen teaches us as much as a desktop does.
 
