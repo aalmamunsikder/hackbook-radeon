@@ -35,11 +35,15 @@ jobs:
         run: |
           bash -n tester/1-make-stick.command
           bash -n tester/2-make-report.command
-          shellcheck -S error tester/*.command kext/*.sh
+          shellcheck -S error tester/*.command kext/*.sh core/*.sh mac/*.sh
       - name: Test the tool
         run: cargo test --release
       - name: Build the driver
         run: kext/build.sh target/tools/firmware
+      - name: Test and build the beginning of the RX 7000 driver
+        run: |
+          core/test.sh
+          mac/build.sh
       - name: Make the package
         run: |
           python3 tester/guide.py

@@ -20,6 +20,8 @@ Cards that macOS runs by itself (RX 6600, 6600 XT, 6800, 6800 XT, most 6900 XT) 
 
 macOS: only Sequoia so far, checked with 15.8.5. On any other version the driver does nothing.
 
+**RX 7000: just begun.** The first step works in a virtual Mac with a made-up RX 7600: an own driver reads what chip it is. It gives no picture and no Metal yet, so there is nothing to test on a real card.
+
 ## Test it
 
 You need a desktop PC that starts macOS Sequoia with OpenCore, one of these cards, and an empty USB stick. The package makes a test stick from your own startup files. Your normal ones stay as they are, and the way back is to take the stick out.
@@ -40,6 +42,8 @@ You need a desktop PC that starts macOS Sequoia with OpenCore, one of these card
 Each place is compared with what is expected first. If one is different, nothing at all is written in that driver.
 
 Boot arguments: `-radeonoff`, `-radeondbg`, `-radeonbeta`. `radeontrial=0x743f` makes the changes for that card number without a card. What the driver did: `ioreg -r -c HackbookRadeon`. With `-radeondbg` it also keeps a text file, `/var/log/HackbookRadeon.txt`, because macOS can't show the saved messages of a driver that OpenCore adds.
+
+For the RX 7000, macOS lacks the display, power and Metal parts, so that is a driver of its own: `core/` is the part without anything of macOS in it, `mac/` the driver around it, and `bench/` a made-up RX 7600 that QEMU gives to a virtual PC (`vfio-user-pci`).
 
 ## Build it
 
