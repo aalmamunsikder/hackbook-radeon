@@ -2,5 +2,6 @@
 //! Everything it says about itself comes from AMD's Linux driver (MIT); the register bases are those of the RX 6600 family,
 //! because no table of a real RX 7600 is here yet.
 pub mod card;
+pub mod forward;
 pub mod table;
 pub mod wire;

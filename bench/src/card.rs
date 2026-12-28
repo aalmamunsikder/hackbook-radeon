@@ -1,5 +1,5 @@
 //! The card as a PC sees it: its settings, its memory and its registers.
-use crate::table;
+use crate::{table, wire::{Device, Pc}};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
@@ -29,18 +29,6 @@ impl Card {
         memory.write_all_at(&table::rx7600(), ((MEMORY_MB as u64) << 20) - (64 << 10))?;
         let registers = HashMap::from([(0xde3, MEMORY_MB), (0x16061, 0x8000_0000)]);
         Ok(Card { settings: settings(), memory, registers, place: 0, log, unknown: Vec::new() })
-    }
-
-    /// Size of a window of the card, by its number in PCI. Zero: there is none.
-    pub fn window(number: u32) -> u64 {
-        match number {
-            0 => WINDOW,
-            2 => DOORBELLS,
-            4 => PORTS,
-            5 => REGISTERS,
-            7 => 4096,
-            _ => 0,
-        }
     }
 
     fn note(&mut self, what: &str, register: u32, value: u32) {
@@ -84,10 +72,27 @@ impl Card {
             }
         }
     }
+}
 
-    pub fn read(&mut self, window: u32, at: u64, bytes: &mut [u8]) {
+impl Device for Card {
+    fn window(&self, number: u32) -> u64 {
+        match number {
+            0 => WINDOW,
+            2 => DOORBELLS,
+            4 => PORTS,
+            5 => REGISTERS,
+            7 => 4096,
+            _ => 0,
+        }
+    }
+
+    fn memory(&self) -> Option<&File> {
+        Some(&self.memory)
+    }
+
+    fn read(&mut self, window: u32, at: u64, bytes: &mut [u8], _: &Pc) {
         bytes.fill(0);
-        if at.checked_add(bytes.len() as u64).is_none_or(|end| end > Card::window(window)) {
+        if at.checked_add(bytes.len() as u64).is_none_or(|end| end > self.window(window)) {
             return;
         }
         match window {
@@ -102,8 +107,8 @@ impl Card {
         }
     }
 
-    pub fn write(&mut self, window: u32, at: u64, bytes: &[u8]) {
-        if at.checked_add(bytes.len() as u64).is_none_or(|end| end > Card::window(window)) {
+    fn write(&mut self, window: u32, at: u64, bytes: &[u8], _: &Pc) {
+        if at.checked_add(bytes.len() as u64).is_none_or(|end| end > self.window(window)) {
             return;
         }
         match window {

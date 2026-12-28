@@ -1,12 +1,11 @@
 //! The talk between QEMU and the card (`vfio-user`, docs/interop/vfio-user.rst in QEMU).
-use crate::card::{Card, WINDOW};
 use rustix::io::Errno;
 use rustix::net::{recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 use std::fs::File;
 use std::io::{Error, ErrorKind, IoSlice, IoSliceMut, Read, Result, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::net::UnixStream;
+use std::os::unix::{fs::FileExt, net::UnixStream};
 
 const HEAD: usize = 16;
 /// The most bytes of one read or write.
@@ -20,11 +19,50 @@ pub struct Shared {
     pub file: Option<File>,
 }
 
-pub struct Wire {
-    line: UnixStream,
+/// The virtual PC as a card sees it.
+#[derive(Default)]
+pub struct Pc {
     pub shared: Vec<Shared>,
     /// One for each interrupt by message.
     pub bells: Vec<Option<OwnedFd>>,
+}
+
+impl Pc {
+    fn place(&self, address: u64, size: usize) -> Option<(&File, u64)> {
+        let part = self.shared.iter().find(|part| address >= part.address && address - part.address < part.size)?;
+        (part.size - (address - part.address) >= size as u64).then_some(())?;
+        Some((part.file.as_ref()?, part.offset + address - part.address))
+    }
+    /// Reads the PC's memory. False: there is none at this address.
+    pub fn read(&self, address: u64, bytes: &mut [u8]) -> bool {
+        self.place(address, bytes.len()).is_some_and(|(file, at)| file.read_exact_at(bytes, at).is_ok())
+    }
+    pub fn write(&self, address: u64, bytes: &[u8]) -> bool {
+        self.place(address, bytes.len()).is_some_and(|(file, at)| file.write_all_at(bytes, at).is_ok())
+    }
+    /// Interrupts the PC.
+    pub fn ring(&self, bell: usize) {
+        if let Some(Some(bell)) = self.bells.get(bell) {
+            let _ = rustix::io::write(bell, &1u64.to_ne_bytes());
+        }
+    }
+}
+
+/// A card that can be put into a virtual PC.
+pub trait Device {
+    /// Size of a window of the card, by its number in PCI (7 are its settings). Zero: there is none.
+    fn window(&self, number: u32) -> u64;
+    /// The memory behind window 0, if the PC may use it directly.
+    fn memory(&self) -> Option<&File> {
+        None
+    }
+    fn read(&mut self, window: u32, at: u64, bytes: &mut [u8], pc: &Pc);
+    fn write(&mut self, window: u32, at: u64, bytes: &[u8], pc: &Pc);
+}
+
+pub struct Wire {
+    line: UnixStream,
+    pub pc: Pc,
 }
 
 struct Message {
@@ -48,7 +86,7 @@ fn words(list: &[u32]) -> Vec<u8> {
 
 impl Wire {
     pub fn new(line: UnixStream) -> Wire {
-        Wire { line, shared: Vec::new(), bells: Vec::new() }
+        Wire { line, pc: Pc::default() }
     }
 
     fn next(&mut self) -> Result<Option<Message>> {
@@ -99,7 +137,7 @@ impl Wire {
     }
 
     /// Answers until the virtual PC is switched off.
-    pub fn serve(&mut self, card: &mut Card) -> Result<()> {
+    pub fn serve(&mut self, card: &mut dyn Device) -> Result<()> {
         while let Some(mut message) = self.next()? {
             let files = std::mem::take(&mut message.files);
             let body = &message.body;
@@ -112,24 +150,23 @@ impl Wire {
                 }
                 2 => {
                     let (offset, address, size) = (u64_at(body, 8)?, u64_at(body, 16)?, u64_at(body, 24)?);
-                    self.shared.push(Shared { address, size, offset, file: files.into_iter().next().map(File::from) });
+                    self.pc.shared.push(Shared { address, size, offset, file: files.into_iter().next().map(File::from) });
                     Ok(Vec::new())
                 }
                 3 => {
                     let (address, size) = (u64_at(body, 8)?, u64_at(body, 16)?);
                     let everything = u32_at(body, 4)? & 2 != 0;
-                    self.shared.retain(|part| !everything && (part.address < address || part.address >= address + size));
+                    self.pc.shared.retain(|part| !everything && (part.address < address || part.address >= address + size));
                     Ok(body.clone())
                 }
                 4 => Ok(words(&[16, 3, 9, 5])), // a PCI card that can be reset, nine windows, five kinds of interrupts
                 5 => {
                     let window = u32_at(body, 8)?;
-                    let size = Card::window(window);
-                    let flags = if size == 0 { 0 } else if window == 0 { 7 } else { 3 };
+                    let size = card.window(window);
+                    let memory = if window == 0 { card.memory().map(File::try_clone).transpose()? } else { None };
+                    let flags = if size == 0 { 0 } else if memory.is_some() { 7 } else { 3 };
                     let info = words(&[32, flags, window, 0, size as u32, (size >> 32) as u32, 0, 0]);
-                    if window == 0 {
-                        debug_assert_eq!(size, WINDOW);
-                        let memory = card.memory.try_clone()?;
+                    if let Some(memory) = memory {
                         self.answer(&message, Ok(info), Some(memory.as_fd()))?;
                         continue;
                     }
@@ -148,12 +185,12 @@ impl Wire {
                 8 => {
                     let (flags, kind, start, count) = (u32_at(body, 4)?, u32_at(body, 8)?, u32_at(body, 12)?, u32_at(body, 16)?);
                     if kind == 1 && flags & 0x20 != 0 && start < 4 && count <= 4 {
-                        self.bells.resize_with(4, || None);
+                        self.pc.bells.resize_with(4, || None);
                         if count == 0 {
-                            self.bells.clear();
+                            self.pc.bells.clear();
                         } else if flags & 4 != 0 {
                             for (i, file) in files.into_iter().enumerate().take(4 - start as usize) {
-                                self.bells[start as usize + i] = Some(file);
+                                self.pc.bells[start as usize + i] = Some(file);
                             }
                         }
                     }
@@ -166,14 +203,14 @@ impl Wire {
                     } else {
                         let mut all = body[..16].to_vec();
                         all.resize(16 + count, 0);
-                        card.read(window, at, &mut all[16..]);
+                        card.read(window, at, &mut all[16..], &self.pc);
                         Ok(all)
                     }
                 }
                 10 => {
                     let (at, window) = (u64_at(body, 0)?, u32_at(body, 8)?);
                     let count = (u32_at(body, 12)? as usize).min(body.len() - 16);
-                    card.write(window, at, &body[16..16 + count]);
+                    card.write(window, at, &body[16..16 + count], &self.pc);
                     Ok(body[..16].to_vec())
                 }
                 15 => {
@@ -182,7 +219,7 @@ impl Wire {
                         let one = 8 + i * 24;
                         let count = u32_at(body, one + 12)?.min(8) as usize;
                         u64_at(body, one + 16)?;
-                        card.write(u32_at(body, one + 8)?, u64_at(body, one)?, &body[one + 16..one + 16 + count]);
+                        card.write(u32_at(body, one + 8)?, u64_at(body, one)?, &body[one + 16..one + 16 + count], &self.pc);
                     }
                     Ok(Vec::new())
                 }
