@@ -1,9 +1,10 @@
 //! The card as a PC sees it: its settings, its memory and its registers.
-use crate::{life::{Life, FIRST, LAST, GRAPHICS, OTHERS}, rom, table, wire::{Device, Pc}, work};
+use crate::{picture::Picture, life::{Life, FIRST, LAST, GRAPHICS, OTHERS}, rom, table, wire::{Device, Pc}, work};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
+use std::time::{Duration, Instant};
 
 pub const MEMORY_MB: u32 = 8192;
 /// How much of the memory a PC can see at once.
@@ -21,7 +22,13 @@ pub struct Card {
     rom_place: usize,
     far: u32,
     pub life: Life,
+    pub picture: Picture,
+    /// Screens to plug in or to pull out later: when, where, which.
+    pub later: Vec<(Duration, usize, Option<crate::screens::Screen>)>,
+    begun: Option<Instant>,
     log: Option<File>,
+    /// When a register was used last.
+    last: Instant,
     /// Registers that were read and that this card knows nothing about.
     pub unknown: Vec<u32>,
 }
@@ -41,10 +48,16 @@ impl Card {
         for hub in [&GRAPHICS, &OTHERS] {
             registers.extend((0..18).map(|i| (hub.busy + i, 1))); // nobody else is changing addresses
         }
-        Ok(Card { settings: settings(), memory, registers, place: 0, rom: rom::build(), rom_place: 0, far: 0, life: Life::default(), log, unknown: Vec::new() })
+        let mut card = Card { settings: settings(), memory, registers, place: 0, rom: rom::build(), rom_place: 0, far: 0, life: Life::default(), picture: Picture::default(), later: Vec::new(), begun: None, log, last: Instant::now(), unknown: Vec::new() };
+        card.picture_ready();
+        Ok(card)
     }
 
     fn note(&mut self, what: &str, register: u32, value: u32) {
+        let long = std::mem::replace(&mut self.last, Instant::now()).elapsed().as_millis();
+        if long > 300 {
+            self.say(&format!("nothing for {long} ms"));
+        }
         if let Some(log) = &mut self.log {
             let _ = writeln!(log, "{what} {register:05x} {value:08x}");
         }
@@ -70,6 +83,10 @@ impl Card {
 
     pub fn register(&mut self, register: u32) -> u32 {
         self.catch_up();
+        if let Some(value) = self.picture_read(register) {
+            self.note("read ", register, value);
+            return value;
+        }
         let value = match register {
             0 => self.place as u32 | 0x8000_0000,
             6 => (self.place >> 31) as u32,
@@ -114,6 +131,7 @@ impl Card {
                     self.poke(register, value);
                 }
                 self.react(register, value, pc);
+                self.picture_react(register, value, pc);
             }
         }
     }
@@ -135,7 +153,18 @@ impl Device for Card {
         Some(&self.memory)
     }
 
-    fn read(&mut self, window: u32, at: u64, bytes: &mut [u8], _: &Pc) {
+    fn tick(&mut self, pc: &Pc) {
+        self.catch_up();
+        let begun = *self.begun.get_or_insert_with(Instant::now);
+        if self.later.first().is_some_and(|first| begun.elapsed() >= first.0) {
+            let (_, socket, screen) = self.later.remove(0);
+            self.plug(socket, screen, pc);
+        }
+        Card::tick(self, pc);
+    }
+
+    fn read(&mut self, window: u32, at: u64, bytes: &mut [u8], pc: &Pc) {
+        Card::tick(self, pc);
         bytes.fill(0);
         if at.checked_add(bytes.len() as u64).is_none_or(|end| end > self.window(window)) {
             return;
@@ -153,6 +182,7 @@ impl Device for Card {
     }
 
     fn write(&mut self, window: u32, at: u64, bytes: &[u8], pc: &Pc) {
+        Card::tick(self, pc);
         if at.checked_add(bytes.len() as u64).is_none_or(|end| end > self.window(window)) {
             return;
         }

@@ -145,6 +145,7 @@ impl Card {
             0x16080 => self.rings(value),
             0x16083 => self.orders(value, pc),
             0x16482 => self.power(value, pc),
+            0x1628a => self.power_for_pictures(value),
             0x320b => self.queue_by_registers(value),
             0x3221 => {
                 self.poke(0x320b, 0);
@@ -298,5 +299,25 @@ impl Card {
         self.say(&format!("POWER order {order:x}, {value:x} -> {back:x}"));
         self.poke(0x16492, back);
         self.poke(0x1649a, 1);
+    }
+
+    /// The same for the picture part, which has a letterbox of its own.
+    fn power_for_pictures(&mut self, order: u32) {
+        let value = self.peek(0x16273);
+        let clock = value >> 16 & 0x7fff;
+        // the slowest and the fastest, in MHz: how the clocks are numbered is in `dcn32_smu13_driver_if.h`
+        let range = match clock { 8 | 9 => [400, 1720], 10 => [717, 717], 11 => [500, 1564], 12 => [716, 1564], 2 => [97, 1125], 3 => [300, 2450], _ => [500, 1200] };
+        let back = match order {
+            2 => 0x0050_5a00,
+            3 | 4 => 1,
+            9 => (value & 0xffff).clamp(range[0], range[1]),
+            0xb => match value & 0xff { 0xff => 2, 0 => range[0], _ => range[1] },
+            0xc => range[1],
+            0x15 => !0,
+            _ => 0,
+        };
+        self.say(&format!("POWER for pictures: order {order:x}, {value:x} -> {back:x}"));
+        self.poke(0x16273, back);
+        self.poke(0x16274, 1);
     }
 }

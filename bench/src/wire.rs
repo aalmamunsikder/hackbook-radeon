@@ -1,4 +1,5 @@
 //! The talk between QEMU and the card (`vfio-user`, docs/interop/vfio-user.rst in QEMU).
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 use rustix::net::{recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 use std::fs::File;
@@ -56,6 +57,8 @@ pub trait Device {
     fn memory(&self) -> Option<&File> {
         None
     }
+    /// Called again and again while nobody asks anything: time passes for the card too.
+    fn tick(&mut self, _: &Pc) {}
     fn read(&mut self, window: u32, at: u64, bytes: &mut [u8], pc: &Pc);
     fn write(&mut self, window: u32, at: u64, bytes: &[u8], pc: &Pc);
 }
@@ -138,7 +141,13 @@ impl Wire {
 
     /// Answers until the virtual PC is switched off.
     pub fn serve(&mut self, card: &mut dyn Device) -> Result<()> {
-        while let Some(mut message) = self.next()? {
+        loop {
+            let mut wait = [PollFd::new(&self.line, PollFlags::IN)];
+            if poll(&mut wait, Some(&Timespec { tv_sec: 0, tv_nsec: 2_000_000 }))? == 0 {
+                card.tick(&self.pc);
+                continue;
+            }
+            let Some(mut message) = self.next()? else { return Ok(()) };
             let files = std::mem::take(&mut message.files);
             let body = &message.body;
             let answer = match message.command {
@@ -228,6 +237,5 @@ impl Wire {
             };
             self.answer(&message, answer, None)?;
         }
-        Ok(())
     }
 }

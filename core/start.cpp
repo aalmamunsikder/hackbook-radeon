@@ -2,21 +2,15 @@
 
 namespace radeon {
 
-// Where a register is: from which of its part's bases it is counted, and how far from there.
-struct Register {
-	uint32_t at;
-	uint8_t base;
-};
-
 // Our part of the card's memory. The first 192 MB stay as they are: there lies the picture that the PC's start left on the screen.
-static constexpr uint64_t Ours = 192 << 20;
+
 static constexpr uint32_t Table = 0;      // the address table: 512 MB in pages of 4 KB, 8 bytes each
 static constexpr uint32_t Loader = 1 << 20, LoaderSize = 1 << 20;
 static constexpr uint32_t Pieces = 2 << 20, PiecesEnd = 6 << 20;
 static constexpr uint32_t SecurityRing = PiecesEnd, SecurityRingSize = 0x1000, SecurityOrder = SecurityRing + 0x1000, SecurityDone = SecurityRing + 0x2000;
 static constexpr uint32_t PowerTable = SecurityRing + 0x10000, Spare = SecurityRing + 0x20000;
 static constexpr uint32_t SchedulerList = Spare + 0x1000, DrawList = Spare + 0x2000, SchedulerEnd = Spare + 0x3000, Test = Spare + 0x4000;
-static constexpr uint32_t Rings = SecurityRing + 0x30000, RingSize = 0x2000, OursSize = 7 << 20;
+static constexpr uint32_t Rings = SecurityRing + 0x30000, RingSize = 0x2000;
 // The addresses at which the card sees the PC's memory.
 static constexpr uint64_t PcStart = 0x7fff00000000;
 static constexpr uint32_t PcMemory = 512 << 20, Page = 0x1000;
@@ -28,14 +22,9 @@ static constexpr uint32_t readAt(uint32_t queue) { return Words + queue * 0x20; 
 static constexpr uint32_t writtenAt(uint32_t queue) { return Words + queue * 0x20 + 8; }
 static constexpr uint32_t answerAt(uint32_t queue) { return Words + 0x200 + queue * 0x20; }
 
-static uint32_t low(uint64_t value) { return static_cast<uint32_t>(value); }
-static uint32_t high(uint64_t value) { return static_cast<uint32_t>(value >> 32); }
-
 // Registers of the bus and of others that are not in a list below.
-static constexpr uint32_t MemorySize = 0xde3, Flush = 0x1fc00, PowerFlags = 0xec400a, Window = 0x40000;
+static constexpr uint32_t PowerFlags = 0xec400a;
 static constexpr Register FlushPlace {0x12d, 2}, BellsOn {0xc0, 2}, BellsDraw {0x4f7640, 3}, BellsCopy {0x4f7642, 3}, BellsScheduler {0x4f7643, 3};
-static constexpr Register FarIndex {0, 1}, FarData {1, 1}, RomStart {0xcc23, 5};
-static constexpr Register RomIndex {0xe4, 0}, RomData {0xe5, 0};
 static constexpr Register LoaderOrder {0x63, 0}, LoaderPlace {0x64, 0}, Alive {0x91, 0}, SecurityVersion {0x7a, 0}, RingOrder {0x80, 0}, RingFilled {0x83, 0}, RingPlace {0x85, 0};
 static constexpr Register PowerOrder {0x282, 0}, PowerValue {0x292, 0}, PowerAnswer {0x29a, 0};
 
@@ -64,18 +53,6 @@ static constexpr uint32_t NextCopy = 0x600, CopyWait = 0x22, CopyWatch = 0x2e, C
 static constexpr Register CopyHalt {0x589a, 1};
 static constexpr uint32_t NextHalt = 0x20;
 
-const char *name(FileName file) {
-	static const char *const names[] {"psp_13_0_7_sos.bin", "smu_13_0_7.bin", "sdma_6_0_2.bin", "gc_11_0_2_pfp.bin", "gc_11_0_2_me.bin", "gc_11_0_2_mec.bin",
-		"gc_11_0_2_mes_2.bin", "gc_11_0_2_mes1.bin", "gc_11_0_2_imu.bin", "gc_11_0_2_rlc.bin"};
-	return file < Files ? names[file] : "?";
-}
-
-// A word of a firmware file. Outside of the file there are zeros.
-uint32_t File::word(size_t at) const {
-	if (!data || at > size || size - at < 4) return 0;
-	return static_cast<uint32_t>(data[at]) | static_cast<uint32_t>(data[at + 1]) << 8 | static_cast<uint32_t>(data[at + 2]) << 16 | static_cast<uint32_t>(data[at + 3]) << 24;
-}
-
 // ---- What is in the firmware files ----
 
 enum Loaders : uint32_t { System = 1, Driver = 2, Keys = 3, List = 4, Versions = 5 };
@@ -89,6 +66,7 @@ static constexpr struct { uint8_t kind, file, place, size, add; } Programs[] {
 	{33, SchedulerFile, 40, 36, 0}, {34, SchedulerFile, 52, 48, 0}, {81, QueueFile, 40, 36, 0}, {82, QueueFile, 52, 48, 0},
 	{68, WakeFile, 24, 32, 0}, {69, WakeFile, 24, 40, 32}, {22, KeeperFile, 120, 116, 0}, {20, KeeperFile, 136, 132, 0}, {21, KeeperFile, 152, 148, 0},
 	{26, KeeperFile, 160, 156, 0}, {48, KeeperFile, 168, 164, 0}, {25, KeeperFile, 184, 180, 0}, {7, KeeperFile, 200, 196, 0}, {8, KeeperFile, 24, 20, 0},
+	{51, ScreenFile, 24, 32, 0},   // for the small processor of the picture part; see picture.cpp
 };
 
 // A piece of the security processor's file. False: it is not in there, or leads out of the file.
@@ -117,61 +95,7 @@ static bool whole(const File (&files)[Files]) {
 	return all <= PiecesEnd - Pieces;
 }
 
-// ---- Registers ----
-
-uint32_t Start::at(const Part *part, const Register &place) const { return part->base[place.base] + place.at; }
-
-uint32_t Start::get(uint32_t reg) const {
-	if (reg < Window) return host.bus.read(host.bus.card, reg);
-	put(at(bus, FarIndex), reg * 4);
-	get(at(bus, FarIndex));
-	return get(at(bus, FarData));
-}
-
-void Start::put(uint32_t reg, uint32_t value) const {
-	if (reg < Window) return host.bus.write(host.bus.card, reg, value);
-	put(at(bus, FarIndex), reg * 4);
-	get(at(bus, FarIndex));
-	put(at(bus, FarData), value);
-}
-
-Answer Start::waitFor(uint32_t reg, uint32_t mask, uint32_t want, uint32_t milliseconds) const {
-	for (uint32_t i = 0; i < 100 + milliseconds; i++) {
-		auto value = get(reg);
-		if (value == 0xffffffff && get(MemorySize) == 0xffffffff) return Answer::NoCard;
-		if ((value & mask) == want) return Answer::Ok;
-		pause(i < 100 ? 10 : 1000);
-	}
-	return Answer::TooLate;
-}
-
 void Start::choose(uint32_t engine, uint32_t pipe, uint32_t user) const { put(at(graphics, Choice), pipe | engine << 2 | user << 4); }
-
-// ---- The card's memory ----
-
-uint64_t Start::address(uint32_t place) const { return cardStart + Ours + place; }
-void Start::word(uint32_t place, uint32_t value) const { reinterpret_cast<volatile uint32_t *>(host.window + Ours)[place / 4] = value; }
-uint32_t Start::word(uint32_t place) const { return reinterpret_cast<volatile uint32_t *>(host.window + Ours)[place / 4]; }
-
-void Start::fill(uint32_t place, size_t size) const {
-	for (size_t i = 0; i < size; i += 4) word(place + static_cast<uint32_t>(i), 0);
-}
-
-void Start::copy(uint32_t place, const uint8_t *from, size_t size) const {
-	File file {from, size};
-	for (size_t i = 0; i + 4 <= size; i += 4) word(place + static_cast<uint32_t>(i), file.word(i));
-	if (size % 4) {
-		uint32_t rest = 0;
-		for (size_t i = 0; i < size % 4; i++) rest |= static_cast<uint32_t>(from[size - size % 4 + i]) << (8 * i);
-		word(place + static_cast<uint32_t>(size & ~static_cast<size_t>(3)), rest);
-	}
-}
-
-void Start::arrive() const {
-	__sync_synchronize();
-	put(Flush, 0);
-	get(Flush);
-}
 
 Answer Start::forget(const Hub &hub, const Part *part) const {
 	auto base = part->base[0];
@@ -212,15 +136,14 @@ Answer Start::run() {
 // Everything that can be checked before the card is changed.
 Answer Start::look() {
 	if (!chip.known()) return Answer::WrongChip;
-	bus = chip.find(Kind::Bus), memory = chip.find(Kind::Memory), security = chip.find(Kind::Security);
-	power = chip.find(Kind::Power), pins = chip.find(Kind::PowerPins), graphics = chip.find(Kind::Graphics);
-	if (!bus || bus->bases < 6 || !memory || !memory->bases || !security || !security->bases || !power || !power->bases || !pins || !pins->bases ||
-		!graphics || graphics->bases < 2) return Answer::BadTable;
+	security = chip.find(Kind::Security), power = chip.find(Kind::Power), graphics = chip.find(Kind::Graphics);
+	if (!security || !security->bases || !power || !power->bases || !graphics || graphics->bases < 2) return Answer::BadTable;
 	for (auto &file : host.files)   // the size of the file is written in it, and its version in the two halves of the third word
 		if (!file.data || file.size < 64 || file.word(0) != file.size || !file.has(file.word(24), file.word(20))) return Answer::BadFirmware;
 	if (host.files[KeeperFile].word(8) >> 16 < 3 || (host.files[KeeperFile].word(8) & 0xffff) != 2 || !whole(host.files)) return Answer::BadFirmware;
 	if (host.windowSize < Ours + OursSize || (static_cast<uint64_t>(chip.memory) << 20) < 1024ull << 20) return Answer::NoWindow;
-	if (get(MemorySize) == 0xffffffff) return Answer::NoCard;
+	auto found = findCard();
+	if (found != Answer::Ok) return found;
 	if (get(at(security, Alive))) return Answer::StillRunning;
 	if (auto table = biosTable(BoardValues)) {
 		if (half(table) < BoardSize + 4) return Answer::NoBoard;
@@ -228,10 +151,7 @@ Answer Start::look() {
 		return Answer::NoBoard;
 	}
 
-	cardStart = static_cast<uint64_t>(get(memory->base[0] + Others.first) & 0xffffff) << 24;
-	cardEnd = (static_cast<uint64_t>(get(memory->base[0] + Others.first + 1) & 0xffffff) << 24) + 0xffffff;
 	offset = static_cast<uint64_t>(get(memory->base[0] + PhysicalStart) & 0xffffff) << 24;
-	if (cardEnd <= cardStart || cardEnd - cardStart + 1 < static_cast<uint64_t>(chip.memory) << 20) return Answer::NoMemory;
 
 	touched = true;
 	put(at(bus, FlushPlace), 0x7f000);   // from now on one can wait for writes to arrive
@@ -435,23 +355,6 @@ Answer Start::ask(uint32_t message, uint32_t value, uint32_t *back) const {
 		pause(i < 100 ? 10 : 1000);
 	}
 	return Answer::TooLate;
-}
-
-uint32_t Start::rom(uint32_t place) const {
-	put(at(pins, RomIndex), (get(at(bus, RomStart)) & 0x7f) + place);
-	return get(at(pins, RomData));
-}
-
-uint32_t Start::half(uint32_t place) const { return rom(place & ~3u) >> (place & 2) * 8 & 0xffff; }
-
-uint32_t Start::biosTable(uint32_t number) const {
-	if (half(0) != 0xaa55) return 0;
-	auto head = half(0x48);
-	if (head & 1 || (half(head + 4) | half(head + 6) << 16) != 0x4d4f5441) return 0;   // "ATOM"
-	auto tables = half(head + 32);
-	if (!tables || tables & 1 || half(tables) < 4 + 2 * number + 2) return 0;
-	auto table = half(tables + 4 + 2 * number);
-	return table & 1 ? 0 : table;
 }
 
 // The voltages and other values of this board, out of the card's own BIOS: 488 bytes after a head of four.

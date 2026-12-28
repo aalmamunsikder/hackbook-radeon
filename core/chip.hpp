@@ -44,7 +44,8 @@ struct Shape {
 
 enum class Answer {
 	Ok, NoCard, NotStarted, NoMemory, NoTable, BadTable, TooManyParts,
-	WrongChip, NoWindow, BadFirmware, StillRunning, TooLate, Refused, NoBoard, WrongResult,   // these only come from Start
+	WrongChip, NoWindow, BadFirmware, StillRunning, TooLate, Refused, NoBoard, WrongResult,   // these come from Start
+	NoScreen, BadSize,   // and these from Picture
 };
 const char *text(Answer);
 

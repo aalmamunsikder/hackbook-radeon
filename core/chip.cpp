@@ -25,6 +25,8 @@ const char *text(Answer answer) {
 		case Answer::Refused: return "the card refused an order";
 		case Answer::NoBoard: return "the card's BIOS has no values for its board";
 		case Answer::WrongResult: return "the card did the order, but the result is wrong";
+		case Answer::NoScreen: return "no screen answers there";
+		case Answer::BadSize: return "this size can't be sent to this screen";
 	}
 	return "?";
 }

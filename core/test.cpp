@@ -1,5 +1,6 @@
 // Tests of `core` on Linux. Usage: core/test.sh
 #include "chip.hpp"
+#include "screen.hpp"
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -107,6 +108,44 @@ int main(int, char **words) {
 	}
 	check(answers[0] && answers[static_cast<int>(Answer::BadTable)], "wild tables give both answers");
 	delete &chip;
+
+	// What a screen says about itself. Made by hand after the standard: 2560 x 1440 at 60 Hz, two standard sizes, one old one.
+	std::vector<uint8_t> says(256);
+	auto put_ = [&](size_t at, std::initializer_list<int> bytes) { for (auto byte : bytes) says[at++] = static_cast<uint8_t>(byte); };
+	auto seal = [&] {
+		for (int block = 0; block < 2; block++) {
+			uint8_t sum = 0;
+			for (int i = 0; i < 127; i++) sum = static_cast<uint8_t>(sum + says[block * 128 + i]);
+			says[block * 128 + 127] = static_cast<uint8_t>(-sum);
+		}
+	};
+	put_(0, {0, 255, 255, 255, 255, 255, 255, 0}), put_(21, {60, 34}), put_(35, {0x20}), put_(38, {0xd1, 0xc0, 0x81, 0x80, 1, 1});
+	put_(54, {0x56, 0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x35, 0x00, 0x58, 0x54, 0x21, 0, 0, 0x1a});
+	put_(72, {0, 0, 0, 0xfc, 0, 'T', 'e', 's', 't', ' ', '1', 10, ' ', ' ', ' ', ' ', ' ', ' '}), put_(126, {1});
+	put_(128, {2, 3, 7, 0, 0x42, 97, 0x90});
+	seal();
+	Screen screen;
+	check(screen.read(says.data(), 256, 700000) && screen.count == 5, "a screen's sizes");
+	check(screen.sizes[0].khz == 241500 && screen.sizes[0].across() == 2720 && screen.sizes[0].down() == 1481 && screen.sizes[0].up[0] && !screen.sizes[0].up[1] && screen.sizes[0].hertz() == 5995, "its best size");
+	check(!strcmp(screen.name, "Test 1") && screen.width == 60, "its name");
+	check(screen.sizes[1].khz == 594000 && screen.sizes[1].wide[0] == 3840, "a size that is only a number");
+	check(screen.read(says.data(), 256, 340000) && screen.count == 4, "sizes too fast for the line are left out");
+	check(screen.read(says.data(), 128, 700000) && screen.count == 4, "only the first block");
+	check(!screen.read(says.data(), 127, 700000) && !screen.read(nullptr, 0, 700000), "too short");
+	says[60]++;
+	check(!screen.read(says.data(), 256, 700000), "a damaged one");
+	bool sound = true;
+	for (int round = 0; round < 200000; round++) {
+		auto wild = says;
+		wild.swap(says);
+		for (int i = roll() % 12; i >= 0; i--) says[8 + roll() % 248] = static_cast<uint8_t>(roll());
+		seal();
+		std::vector<uint8_t> exact(says.begin(), says.begin() + (roll() % 4 ? 256 : 128));
+		screen.read(exact.data(), exact.size(), 700000);
+		for (size_t i = 0; i < screen.count; i++) sound = sound && screen.sizes[i].sound() && screen.sizes[i].khz <= 700000 && screen.count <= Screen::Most;
+		wild.swap(says);
+	}
+	check(sound, "wild words of a screen give only sizes that can be sent");
 	printf("%s %d ok, %d bad\n", bad ? "NOT GOOD." : "All good.", good, bad);
 	return bad != 0;
 }
