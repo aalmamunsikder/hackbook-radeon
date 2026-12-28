@@ -7,32 +7,35 @@ use std::io::{Error, ErrorKind, IoSlice, IoSliceMut, Read, Result, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::{fs::FileExt, net::UnixStream};
+use std::sync::Arc;
 
 const HEAD: usize = 16;
 /// The most bytes of one read or write.
 const MOST: usize = 1 << 20;
 
 /// A piece of the virtual PC's memory that the card may use.
+#[derive(Clone)]
 pub struct Shared {
     pub address: u64,
     pub size: u64,
     pub offset: u64,
-    pub file: Option<File>,
+    pub file: Option<Arc<File>>,
 }
 
 /// The virtual PC as a card sees it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Pc {
     pub shared: Vec<Shared>,
     /// One for each interrupt by message.
-    pub bells: Vec<Option<OwnedFd>>,
+    pub bells: Vec<Option<Arc<OwnedFd>>>,
 }
 
 impl Pc {
-    fn place(&self, address: u64, size: usize) -> Option<(&File, u64)> {
+    /// The file behind an address, and the place in it.
+    pub fn place(&self, address: u64, size: usize) -> Option<(&File, u64)> {
         let part = self.shared.iter().find(|part| address >= part.address && address - part.address < part.size)?;
         (part.size - (address - part.address) >= size as u64).then_some(())?;
-        Some((part.file.as_ref()?, part.offset + address - part.address))
+        Some((part.file.as_deref()?, part.offset + address - part.address))
     }
     /// Reads the PC's memory. False: there is none at this address.
     pub fn read(&self, address: u64, bytes: &mut [u8]) -> bool {
@@ -44,7 +47,7 @@ impl Pc {
     /// Interrupts the PC.
     pub fn ring(&self, bell: usize) {
         if let Some(Some(bell)) = self.bells.get(bell) {
-            let _ = rustix::io::write(bell, &1u64.to_ne_bytes());
+            let _ = rustix::io::write(&**bell, &1u64.to_ne_bytes());
         }
     }
 }
@@ -159,7 +162,7 @@ impl Wire {
                 }
                 2 => {
                     let (offset, address, size) = (u64_at(body, 8)?, u64_at(body, 16)?, u64_at(body, 24)?);
-                    self.pc.shared.push(Shared { address, size, offset, file: files.into_iter().next().map(File::from) });
+                    self.pc.shared.push(Shared { address, size, offset, file: files.into_iter().next().map(|file| Arc::new(File::from(file))) });
                     Ok(Vec::new())
                 }
                 3 => {
@@ -199,7 +202,7 @@ impl Wire {
                             self.pc.bells.clear();
                         } else if flags & 4 != 0 {
                             for (i, file) in files.into_iter().enumerate().take(4 - start as usize) {
-                                self.pc.bells[start as usize + i] = Some(file);
+                                self.pc.bells[start as usize + i] = Some(Arc::new(file));
                             }
                         }
                     }

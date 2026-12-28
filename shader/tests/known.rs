@@ -246,8 +246,8 @@ define void @copy(ptr addrspace(1) %from, ptr addrspace(1) %out, i32 %i) {
 #[test]
 fn a_picture_of_depth_is_read_at_its_full_size() {
     let (result, world) = both(DEPTH).with(World::new(3), &mut |_| {}).unwrap();
-    // the largest level lies first; its lines of 16 numbers begin every 256 bytes
-    let (out, picture) = (world.find("float", 0), world.find("depth2d<float, read>", 0));
+    // the card has the smallest size first: 4 and 8 lines come before the 16 of the full size, and each line begins 256 bytes after the last
+    let (out, picture) = (world.find("float", 0), &world.find("depth2d<float, read>", 0)[12 * 256..]);
     assert!((0..16).all(|y| out[y * 64..y * 64 + 64] == picture[y * 256..y * 256 + 64]));
     assert_eq!(result.off, 0, "{}", result.first);
 }

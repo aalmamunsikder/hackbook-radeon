@@ -25,6 +25,9 @@ pub struct Code {
     pub registers: Vec<(u32, u32)>,
     pub links: entry::Links,
     pub attributes: Vec<entry::Attribute>,
+    /// The shader can give up a pixel, and it wants depth to be tested before it runs.
+    pub discards: bool,
+    pub early: bool,
 }
 
 fn layout() -> &'static str {
@@ -219,9 +222,11 @@ fn switches(whole: &str, text: &str) -> Result<air::Switches, String> {
 
 /// All of a shader for the card, as text.
 pub fn text(bitcode: &[u8], settings: &Settings) -> Result<(String, air::Shader, entry::Links, Vec<entry::Attribute>), String> {
-    let whole = llvm::text(bitcode)?;
-    let text = rewrite(&whole, true, settings.constant);
-    let shader = air::read(&whole.replace("addrspace(2)", "addrspace(4)"), &switches(&whole, &text)?)?;
+    text_of(&llvm::text(bitcode)?, settings)
+}
+fn text_of(whole: &str, settings: &Settings) -> Result<(String, air::Shader, entry::Links, Vec<entry::Attribute>), String> {
+    let text = rewrite(whole, true, settings.constant);
+    let shader = air::read(&whole.replace("addrspace(2)", "addrspace(4)"), &switches(whole, &text)?)?;
     let attributes = settings.attributes.clone().unwrap_or_else(|| entry::natural(&shader));
     let (entry, links) = entry::write(&shader, &attributes)?;
     let mut done = format!("target triple = \"{}\"\n{}\n", llvm::CARD.triple, layout());
@@ -265,14 +270,20 @@ pub fn starts(text: &str) -> Vec<&str> {
 }
 
 pub fn card(bitcode: &[u8], settings: &Settings) -> Result<Code, String> {
-    let (text, shader, links, attributes) = text(bitcode, settings)?;
+    card_of(&llvm::text(bitcode)?, settings)
+}
+/// The same from a shader's text.
+pub fn card_of(whole: &str, settings: &Settings) -> Result<Code, String> {
+    let discards = whole.lines().any(|line| line.contains("call ") && line.contains("@air.discard_fragment"));
+    let early = whole.contains("\"early_fragment_tests\"") || whole.contains("air.early_fragment_tests");
+    let (text, shader, links, attributes) = text_of(whole, settings)?;
     let object = llvm::compile(&llvm::CARD, &text, Some(LIBRARY), "always-inline,function(sroa,instsimplify),globalopt,default<O2>").inspect_err(|_| {
         if let Some(path) = std::env::var_os("SHADER_BAD") {
             let _ = std::fs::write(path, &text);
         }
     })?;
     let (bytes, text, registers, addresses) = join(&object)?;
-    Ok(Code { shader, bytes, text, addresses, registers, links, attributes })
+    Ok(Code { shader, bytes, text, addresses, registers, links, attributes, discards, early })
 }
 
 /// Text for this PC, to compare with: Apple's functions stay calls, and nothing may be made less exact.

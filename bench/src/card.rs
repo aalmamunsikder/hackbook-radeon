@@ -14,6 +14,8 @@ const PORTS: u64 = 256;
 const REGISTERS: u64 = 1 << 20;
 
 pub struct Card {
+    /// What the drawing part could not do.
+    pub trouble: Vec<String>,
     pub settings: [u8; 4096],
     pub memory: File,
     registers: HashMap<u32, u32>,
@@ -22,6 +24,7 @@ pub struct Card {
     rom_place: usize,
     far: u32,
     pub life: Life,
+    pub painter: Option<Box<dyn crate::work::Painter>>,
     pub picture: Picture,
     /// Screens to plug in or to pull out later: when, where, which.
     pub later: Vec<(Duration, usize, Option<crate::screens::Screen>)>,
@@ -48,7 +51,8 @@ impl Card {
         for hub in [&GRAPHICS, &OTHERS] {
             registers.extend((0..18).map(|i| (hub.busy + i, 1))); // nobody else is changing addresses
         }
-        let mut card = Card { settings: settings(), memory, registers, place: 0, rom: rom::build(), rom_place: 0, far: 0, life: Life::default(), picture: Picture::default(), later: Vec::new(), begun: None, log, last: Instant::now(), unknown: Vec::new() };
+        let mut card = Card {
+            trouble: Vec::new(), settings: settings(), memory, registers, place: 0, rom: rom::build(), rom_place: 0, far: 0, life: Life::default(), painter: None, picture: Picture::default(), later: Vec::new(), begun: None, log, last: Instant::now(), unknown: Vec::new() };
         card.picture_ready();
         Ok(card)
     }
@@ -68,6 +72,9 @@ impl Card {
         if let Some(log) = &mut self.log {
             let _ = writeln!(log, "= {what}");
         }
+    }
+    pub fn has_log(&self) -> bool {
+        self.log.is_some()
     }
     pub fn peek(&self, register: u32) -> u32 {
         self.registers.get(&self.slot(register)).copied().unwrap_or(0)

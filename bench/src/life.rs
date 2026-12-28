@@ -45,6 +45,10 @@ pub struct Life {
     pub later: Vec<(Instant, u32, u32)>,
     pub queues: Vec<Queue>,
     pub working: bool,
+    /// Whose list of orders is being carried out: 0 is the driver itself, the others are programs with address tables of their own.
+    pub user: u32,
+    /// Grows when an address may lead to another place than before.
+    pub epoch: u64,
     /// The kinds of entries that were used in the address tables.
     pub entries: Vec<(&'static str, u64)>,
 }
@@ -68,6 +72,9 @@ impl Card {
     /// Where an address of the card leads for the card's own use (context 0).
     /// `right`: 0x20 to read, 0x40 to write.
     pub fn find(&mut self, hub: &Hub, address: u64, right: u64) -> Option<Place> {
+        if self.life.user != 0 && hub.control == GRAPHICS.control {
+            return self.find_of(self.life.user, address, right);
+        }
         let window = (FIRST as u64) << 24..(LAST as u64 + 1) << 24;
         if window.contains(&address) {
             return Some(Place::Card(address - window.start));
@@ -91,6 +98,32 @@ impl Card {
         }
         let place = (entry & 0xffff_ffff_f000) + (address & 0xfff);
         (entry & (1 | right) == 1 | right).then_some(if entry & 2 != 0 { Place::Pc(place) } else { Place::Card(place) })
+    }
+
+    /// The same for a program: its tables have up to four levels, and an entry can stand for a whole stretch.
+    fn find_of(&mut self, user: u32, address: u64, right: u64) -> Option<Place> {
+        let hub = &GRAPHICS;
+        let (control, page) = (self.peek(hub.control + user), (address & 0xffff_ffff_ffff) >> 12);
+        let (first, last) = (self.pair(hub.start + 2 * user), self.pair(hub.end + 2 * user));
+        if control & 1 == 0 || page < first || page > last {
+            return None;
+        }
+        let bits = 9 + (control >> 3 & 0xf);
+        let mut entry = self.pair(hub.table + 2 * user);
+        for level in (0..=(control >> 1 & 3)).rev() {
+            if entry & 3 != 1 {
+                return None; // no table, or one in the PC's memory
+            }
+            let index = (page - first) >> (level * bits) & ((1 << bits) - 1);
+            let mut bytes = [0; 8];
+            self.memory.read_exact_at(&mut bytes, (entry & 0xffff_ffff_f000) + index * 8).ok()?;
+            entry = u64::from_le_bytes(bytes);
+            if level == 0 || entry >> 54 & 1 != 0 {
+                let place = (entry & 0xffff_ffff_f000) + (address & ((0x1000u64 << (level * bits)) - 1));
+                return (entry & (1 | right) == 1 | right).then_some(if entry & 2 != 0 { Place::Pc(place) } else { Place::Card(place) });
+            }
+        }
+        None
     }
 
     /// Reads from the card's addresses, page by page.
@@ -158,6 +191,7 @@ impl Card {
                 for hub in [&GRAPHICS, &OTHERS] {
                     if (hub.ask..hub.ask + 18).contains(&register) {
                         self.poke(register - hub.ask + hub.done, value & 0xffff); // forgets old addresses at once
+                        self.life.epoch += 1;
                     }
                 }
             }

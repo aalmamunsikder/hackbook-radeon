@@ -15,6 +15,11 @@ pub fn from(x: f32) -> u16 {
     let kept = round.to_bits() - step.to_bits();
     sign | ((((size >> 23).max(113) - 113) << 10) + kept) as u16
 }
+/// The next half that isn't larger.
+pub fn toward_zero(x: f32) -> u16 {
+    let near = from(x);
+    if x.is_nan() || x.is_infinite() || to(near).abs() <= x.abs() { near } else { near - 1 }
+}
 pub fn to(x: u16) -> f32 {
     let sign = (x as u32 & 0x8000) << 16;
     let (power, rest) = (x as u32 >> 10 & 31, x as u32 & 1023);

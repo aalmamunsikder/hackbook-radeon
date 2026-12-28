@@ -45,6 +45,7 @@ jobs:
           core/test.sh
           mac/build.sh
           (cd shader && cargo test --release)
+          (cd metal && cargo test --release)
       - name: Make the package
         run: |
           python3 tester/guide.py

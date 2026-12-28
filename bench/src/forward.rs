@@ -1,11 +1,14 @@
 //! The other side of Apple's forwarding Metal part (`AppleParavirtGPU`), as far as it is needed to see what macOS hands over:
-//! it answers every command at once, carries nothing out, and writes everything down. How it talks was read in Apple's driver.
+//! it answers every command, carries out only what a `Drawer` can, and writes everything down. How it talks was read in Apple's driver.
 use crate::wire::{Device, Pc};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const WINDOW: u64 = 16 << 10;
 /// The registers start here in the window.
@@ -88,7 +91,14 @@ fn name(command: u16) -> &'static str {
     }
 }
 
+/// Carries out the work that the card gets.
+pub trait Drawer: Send {
+    /// `what`: the command's own words, without its head.
+    fn command(&mut self, command: u16, what: &[u8], pc: &Pc);
+}
+
 /// One of the rings that commands come in.
+#[derive(Clone)]
 struct Ring {
     /// The pages of its commands.
     pages: Vec<u32>,
@@ -103,9 +113,31 @@ struct Task {
     objects: Option<(u64, u32)>,
 }
 
+type Registers = Arc<Mutex<HashMap<u32, u32>>>;
+
+/// The card as the PC sees it. The work itself is done beside it, so that the PC never waits for a bell.
 pub struct Forward {
     settings: [u8; 4096],
-    registers: HashMap<u32, u32>,
+    registers: Registers,
+    bells: mpsc::Sender<(Bell, Pc)>,
+    log: File,
+    /// Where the page stands that the PC and its screen share. 0: nowhere yet.
+    screen: Arc<AtomicU64>,
+    /// When the screen last began a picture.
+    begun: Instant,
+}
+enum Bell {
+    /// The card was switched on.
+    On,
+    Ring(u32),
+}
+
+struct Back {
+    registers: Registers,
+    /// Width and height of the screen, if one is plugged in, and the page that it shares with the PC.
+    size: Option<[u16; 2]>,
+    screen: Arc<AtomicU64>,
+    drawer: Option<Box<dyn Drawer>>,
     rings: BTreeMap<u32, Ring>,
     tasks: BTreeMap<u32, Task>,
     facts: Vec<(u32, u32)>,
@@ -126,11 +158,20 @@ fn page(number: u32) -> u64 {
     (number as u64 & 0x7fff_ffff) << 12
 }
 
+fn happens(registers: &Registers, pc: &Pc, at: u64, what: u32) {
+    let mut there = [0; 8];
+    if pc.read(at + 0x100, &mut there) {
+        pc.write(at + 0x100, &(word(&there, 0) | what).to_le_bytes());
+        *registers.lock().unwrap().entry(5).or_default() |= 1;
+        pc.ring(0);
+    }
+}
+
 impl Forward {
-    /// `other`: answers that differ from `FACTS`.
-    pub fn new(folder: PathBuf, other: &[(u32, u32)]) -> std::io::Result<Forward> {
+    /// `other`: answers that differ from `FACTS`; `size`: of the screen that is plugged in.
+    pub fn new(folder: PathBuf, other: &[(u32, u32)], drawer: Option<Box<dyn Drawer>>, size: Option<[u16; 2]>) -> std::io::Result<Forward> {
         fs::create_dir_all(&folder)?;
-        let log = File::create(folder.join("log.txt"))?;
+        let log = File::options().create(true).append(true).open(folder.join("log.txt"))?;
         let mut settings = [0; 4096];
         let mut put = |at: usize, bytes: &[u8]| settings[at..at + bytes.len()].copy_from_slice(bytes);
         put(0x00, &[0x6b, 0x10, 0xee, 0xee]); // the number that Apple's forwarding driver looks for
@@ -138,25 +179,95 @@ impl Forward {
         put(0x34, &[0xa0]);
         put(0x3d, &[0x01]);
         put(0xa0, &[0x05, 0x00, 0x80, 0x00]); // interrupts by message, 64 bits
-        Ok(Forward {
-            settings,
-            registers: HashMap::from([(0x8b, 1)]), // one screen, with nothing connected
+        let registers = Registers::new(Mutex::new(HashMap::from([(0x8b, 1)]))); // one screen, with nothing connected
+        let screen = Arc::new(AtomicU64::new(0));
+        let mut back = Back {
+            registers: registers.clone(),
+            size,
+            screen: screen.clone(),
+            drawer,
             rings: BTreeMap::new(),
             tasks: BTreeMap::new(),
             facts: FACTS.iter().map(|&(number, _, value)| (number, other.iter().find(|o| o.0 == number).map_or(value, |o| o.1))).collect(),
             folder,
-            log,
+            log: log.try_clone()?,
             count: 0,
             seen: BTreeSet::new(),
-        })
+        };
+        let (bells, heard) = mpsc::channel();
+        thread::Builder::new().stack_size(64 << 20).spawn(move || {
+            while let Ok((bell, pc)) = heard.recv() {
+                back.hear(bell, &pc);
+            }
+        })?;
+        Ok(Forward { settings, registers, bells, log, screen, begun: Instant::now() })
     }
 
     fn note(&mut self, text: &str) {
         let _ = writeln!(self.log, "{text}");
     }
-
     fn get(&self, register: u32) -> u32 {
-        self.registers.get(&register).copied().unwrap_or(0)
+        self.registers.lock().unwrap().get(&register).copied().unwrap_or(0)
+    }
+}
+
+impl Back {
+    fn note(&mut self, text: &str) {
+        let _ = writeln!(self.log, "{text}");
+    }
+    fn get(&self, register: u32) -> u32 {
+        self.registers.lock().unwrap().get(&register).copied().unwrap_or(0)
+    }
+
+    fn hear(&mut self, bell: Bell, pc: &Pc) {
+        match bell {
+            // the first ring stands after the page of stamps
+            Bell::On => {
+                let (first, start) = (self.get(12), self.get(4) >> 12);
+                let pages = (first + start..first + (self.get(1) >> 12)).collect();
+                self.registers.lock().unwrap().insert(3, 0);
+                self.rings = BTreeMap::from([(0, Ring { pages, places: None, stamp: 0 })]);
+                self.tasks.clear();
+            }
+            Bell::Ring(number) => {
+                if !self.rings.contains_key(&number) {
+                    return self.note(&format!("a bell for ring {number}, which there is not"));
+                }
+                // one ring can wait for another: all are looked at until none goes on
+                while self.rings.keys().copied().collect::<Vec<_>>().into_iter().fold(false, |on, ring| self.take_new(pc, ring) || on) {}
+            }
+        }
+    }
+    /// The PC made a page to share with a screen: the screen says there what it is.
+    fn plug(&mut self, pc: &Pc, port: u32, at: u64) {
+        let half = |place: u64, value: u16| pc.write(at + place, &value.to_le_bytes());
+        half(0x12, port as u16);
+        let Some([width, height]) = self.size.filter(|_| port == 0) else { return };
+        pc.write(at, &1u32.to_le_bytes()); // its number
+        pc.write(at + 4, b"Hackbook\0");
+        half(0x14, 600); // millimetres
+        half(0x16, 340);
+        pc.write(at + 0x50, &[1]);
+        pc.write(at + 0x200, &1u32.to_le_bytes());
+        half(0x208, 1); // one size, 60 times a second
+        half(0x210, width);
+        half(0x212, height);
+        pc.write(at + 0x214, &(60u32 << 16).to_le_bytes());
+        self.screen.store(at, Ordering::Release);
+        self.happens(pc, at, 4);
+    }
+    /// Tells the PC that something happened at the screen: 1 a picture is through, 4 it is there, 8 it is gone.
+    fn happens(&self, pc: &Pc, at: u64, what: u32) {
+        happens(&self.registers, pc, at, what);
+    }
+    /// Whether everything that a command waits for is done.
+    fn ready(&self, pc: &Pc, command: &[u8]) -> bool {
+        let barriers = (word(command, 0) >> 16) as usize;
+        (0..barriers).all(|i| {
+            let mut stamp = [0; 4];
+            pc.read(page(self.get(12)) + word(command, 12 + i * 8) as u64 * 4, &mut stamp);
+            word(&stamp, 0).wrapping_sub(word(command, 16 + i * 8)) as i32 >= 0
+        })
     }
 
     /// Where a place in a task's own memory stands in the PC's.
@@ -232,7 +343,11 @@ impl Forward {
         }
         self.note(&line);
         let task = word(what, 0);
+        if let Some(drawer) = &mut self.drawer {
+            drawer.command(command, what, pc);
+        }
         match command {
+            1 => self.plug(pc, task, page(word(what, 4))),
             0x3a => {
                 let mut all: Vec<u8> = Vec::new();
                 for (number, value) in &self.facts {
@@ -288,19 +403,9 @@ impl Forward {
         }
     }
 
-    /// Takes the commands of a ring until there are none: the PC rings only when it sees that all before were read, so a
-    /// command that comes while the last one is carried out has no bell of its own.
-    fn take(&mut self, pc: &Pc, number: u32) {
-        while self.take_new(pc, number) {}
-    }
-
     /// Takes the commands of a ring that are new, and says whether there were any.
     fn take_new(&mut self, pc: &Pc, number: u32) -> bool {
-        let Some(ring) = self.rings.get(&number) else {
-            self.note(&format!("a bell for ring {number}, which there is not"));
-            return false;
-        };
-        let (pages, places, stamp) = (ring.pages.clone(), ring.places, ring.stamp);
+        let Some(Ring { pages, places, stamp }) = self.rings.get(&number).cloned() else { return false };
         let size = (pages.len() * PAGE) as u32;
         let mut state = [0; 8];
         match places {
@@ -329,32 +434,37 @@ impl Forward {
             }
             all
         };
-        let mut answered = false;
+        let start = at;
         while at != end {
             let length = word(&read(at, 12), 4);
             if length < 12 || length > end.wrapping_sub(at) || length > size {
                 self.note(&format!("ring {number}: a command of {length} bytes at {at:#x}, written up to {end:#x}"));
-                at = end;
-                break;
+                match places {
+                    Some(places) => drop(pc.write(places + 4, &end.to_le_bytes())),
+                    None => drop(self.registers.lock().unwrap().insert(3, end)),
+                }
+                return true;
             }
             let command = read(at, length as usize);
+            if !self.ready(pc, &command) {
+                break;
+            }
             self.command(pc, number, &command);
             at = at.wrapping_add(length);
             let answer = word(&command, 8);
             if answer != 0 {
                 pc.write(page(self.get(12)) + stamp as u64 * 4, &answer.to_le_bytes());
-                answered = true;
+            }
+            match places {
+                Some(places) => drop(pc.write(places + 4, &at.to_le_bytes())),
+                None => drop(self.registers.lock().unwrap().insert(3, at)),
+            }
+            if answer != 0 {
+                *self.registers.lock().unwrap().entry(6).or_default() |= 1 << (stamp % 32);
+                pc.ring(0);
             }
         }
-        match places {
-            Some(places) => drop(pc.write(places + 4, &at.to_le_bytes())),
-            None => drop(self.registers.insert(3, at)),
-        }
-        if answered {
-            *self.registers.entry(6).or_default() |= 1 << (stamp % 32);
-            pc.ring(0);
-        }
-        places.is_some()
+        at != start
     }
 }
 
@@ -364,6 +474,18 @@ impl Device for Forward {
             0 => WINDOW,
             7 => 4096,
             _ => 0,
+        }
+    }
+
+    fn tick(&mut self, pc: &Pc) {
+        let at = self.screen.load(Ordering::Acquire);
+        if at == 0 || self.begun.elapsed() < Duration::from_millis(16) {
+            return;
+        }
+        self.begun = Instant::now();
+        let mut wanted = [0; 4];
+        if pc.read(at + 0x104, &mut wanted) && wanted[0] & 1 == 1 {
+            happens(&self.registers, pc, at, 1);
         }
     }
 
@@ -380,7 +502,7 @@ impl Device for Forward {
         }
         let register = ((at - REGISTERS) / 4) as u32;
         let value = match register {
-            5 | 6 | 11 => self.registers.insert(register, 0).unwrap_or(0), // what happened; gone when it is read
+            5 | 6 | 11 => self.registers.lock().unwrap().insert(register, 0).unwrap_or(0), // what happened; gone when it is read
             _ => self.get(register),
         };
         if !matches!(register, 3 | 5 | 6 | 11) {
@@ -411,20 +533,17 @@ impl Device for Forward {
         if !matches!(register, 2 | 8) {
             self.note(&format!("write {:#x} = {value:#x}", register * 4));
         }
-        self.registers.insert(register, value);
-        match register {
-            // On: the first ring stands after the page of stamps.
-            0 if value & 1 != 0 => {
-                let (first, start) = (self.get(12), self.get(4) >> 12);
-                let pages = (first + start..first + (self.get(1) >> 12)).collect();
-                self.registers.insert(3, 0);
-                self.rings = BTreeMap::from([(0, Ring { pages, places: None, stamp: 0 })]);
-                self.tasks.clear();
+        self.registers.lock().unwrap().insert(register, value);
+        let bell = match register {
+            0 if value & 1 != 0 => Bell::On,
+            2 => Bell::Ring(0),
+            8 => Bell::Ring(value),
+            13 if value & 0x7fff_ffff != VERSION => {
+                self.registers.lock().unwrap().insert(13, VERSION | 0x8000_0000);
+                return;
             }
-            2 => self.take(pc, 0),
-            8 => self.take(pc, value),
-            13 if value & 0x7fff_ffff != VERSION => drop(self.registers.insert(13, VERSION | 0x8000_0000)),
-            _ => {}
-        }
+            _ => return,
+        };
+        let _ = self.bells.send((bell, pc.clone()));
     }
 }

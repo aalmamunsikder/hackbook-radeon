@@ -273,7 +273,7 @@ impl World {
             Shape::Cube => [16, 16, if name.contains("array") { 24 } else { 6 }],
             _ => [16, 16, 4],
         };
-        let mut picture = Texture { base: 0, size, levels: 3, format, shape, swizzle: if format == 22 { [4, 0, 0, 1] } else { [4, 5, 6, 7] } };
+        let mut picture = Texture { base: 0, size, levels: 3, format, shape, swizzle: if format == 22 { [4, 0, 0, 1] } else { [4, 5, 6, 7] }, row: 0, first: 0, most: 3, under: 0 };
         let index = self.blocks.len();
         if name == "texture_buffer" {
             let start = self.block(4096 * 16, metal);
@@ -374,8 +374,8 @@ impl World {
     fn state(&self) -> Vec<Vec<u8>> {
         (0..self.blocks.len()).map(|i| self.bytes(i).to_vec()).collect()
     }
-    fn memory(&self, program: &card::Program, code: &Code) -> Memory {
-        let mut memory = Memory(self.blocks.iter().map(|block| (block.start, block.size as u64)).collect(), None);
+    fn memory(&self, program: &card::Program, code: &Code) -> Memory<'static> {
+        let mut memory = Memory(self.blocks.iter().map(|block| (block.start, block.size as u64)).collect(), None, None);
         memory.0.push((program.base, code.bytes.len() as u64));
         memory
     }
@@ -903,7 +903,7 @@ impl Both {
         let memory = world.memory(&self.card, &self.code);
         let mut wave = Wave::new(&self.card, covered);
         (wave.s[0], wave.s[1], wave.s[2]) = (world.table as u32, (world.table >> 32) as u32, 0);
-        wave.corners = corners.clone();
+        wave.corners = vec![std::sync::Arc::new(corners.clone())];
         // which of its starting values the shader takes is in a register; they lie in this order
         let asked = self.card.registers.get(&0x286cc).copied().unwrap_or(0) | self.card.registers.get(&0x286d0).copied().unwrap_or(0);
         for lane in 0..LANES {

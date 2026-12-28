@@ -42,6 +42,12 @@ pub fn banked(register: u32) -> bool {
     (0x3209..0x3270).contains(&register) || (0x30e0..0x3100).contains(&register) || (0xc800..0xc807).contains(&register) || (0xc808..0xc8ff).contains(&register)
 }
 
+/// The part of the card that draws and calculates; see the folder `metal`. Without one, such orders only go to the log.
+pub trait Painter: Send {
+    /// Carries out an order: its number, its first word, and what follows. Says whether it knew it.
+    fn order(&mut self, card: &mut Card, order: u32, head: u32, words: &[u32], pc: &Pc) -> bool;
+}
+
 impl Card {
     /// A queue that a driver describes with registers.
     pub fn queue_by_registers(&mut self, active: u32) {
@@ -168,6 +174,18 @@ impl Card {
         self.life.working = false;
     }
 
+    /// Carries out a list of orders for a program, without a queue around it.
+    pub fn list(&mut self, user: u32, words: &[u32], pc: &Pc) {
+        let queue = Queue { name: "list".into(), kind: Kind::Graphics, bell: !0, base: 0, size: 0, at: 0, until: 0, report: 0, ring: 0 };
+        let data = words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
+        self.life.user = user;
+        let done = self.carry_out(&queue, &data, pc);
+        self.life.user = 0;
+        if done < data.len() {
+            self.say(&format!("LIST of user {user} stands still after {done:x} of {:x} bytes", data.len()));
+        }
+    }
+
     /// Whether the small processor behind a queue has been started.
     fn awake(&self, queue: &Queue) -> bool {
         let running = self.peek(0xc807);
@@ -219,7 +237,10 @@ impl Card {
             return data.len();
         }
         let w = |i: usize| word(data, i * 4);
-        self.say(&format!("DOES {}: {order:x} {}", queue.name, (1..(count + 2).min(9)).map(|i| format!("{:x}", w(i))).collect::<Vec<_>>().join(" ")));
+        let shown = if self.life.user != 0 { 200 } else { 9 };
+        if self.has_log() {
+            self.say(&format!("DOES {}: {order:x} {}", queue.name, (1..(count + 2).min(shown)).map(|i| format!("{:x}", w(i))).collect::<Vec<_>>().join(" ")));
+        }
         let place = |i: usize| long(data, i * 4);
         match order {
             0x10 | 0x12 | 0x22 | 0x28 | 0x42 | 0x4a | 0x58 | 0x90 | 0x8b | 0x46 | 0xa0 | 0x11 | 0x13 => {} // nothing, wait for others, empty caches...
@@ -256,18 +277,21 @@ impl Card {
                     self.set_register(w(2), w(4), pc);
                 }
                 let value = if w(1) >> 4 & 1 != 0 { self.fetch(&GRAPHICS, place(2) & !3, 4, pc).map_or(0, |data| word(&data, 0)) } else { self.register(if w(1) >> 6 & 3 == 1 { w(3) } else { w(2) }) };
-                if !compare(w(1) & 7, value & w(5), w(4)) {
+                if !compare(w(1) & 7, value & w(5), if w(1) >> 6 & 3 == 1 { w(4) & w(5) } else { w(4) }) {
                     self.say(&format!("QUEUE {} waits: {value:x}", queue.name));
                     return 0;
                 }
             }
             0x3f | 0x33 => {
                 let user = w(3) >> 24 & 0xf;
-                if user != 0 {
-                    self.say(&format!("QUEUE {}: a list of user {user}, which this card can't find", queue.name));
-                } else if let Some(list) = self.fetch(&GRAPHICS, place(1) & !3, (w(3) & 0xf_ffff) as usize * 4, pc) {
+                let before = self.life.user;
+                self.life.user = if before != 0 { before } else { user };
+                self.life.epoch += 1; // a program may have got other memory since the last list
+                if let Some(list) = self.fetch(&GRAPHICS, place(1) & !3, (w(3) & 0xf_ffff) as usize * 4, pc) {
+                    self.say(&format!("LIST of user {}, {} words at {:x}", self.life.user, list.len() / 4, place(1) & !3));
                     self.carry_out(queue, &list, pc);
                 }
+                self.life.user = before;
             }
             0xa2 => {
                 let (me, pipe, number) = (w(1) >> 18 & 3, w(1) >> 16 & 3, w(1) >> 13 & 7);
@@ -281,7 +305,14 @@ impl Card {
                 let bell = w(2) >> 2 & 0x3ff_ffff;
                 self.life.queues.retain(|queue| queue.bell != bell);
             }
-            _ => self.say(&format!("QUEUE {}: order {order:x} is unknown here", queue.name)),
+            _ => {
+                let words = (1..count + 2).map(w).collect::<Vec<_>>();
+                let mut painter = self.painter.take();
+                if !painter.as_mut().is_some_and(|painter| painter.order(self, order, head, &words, pc)) {
+                    self.say(&format!("QUEUE {}: order {order:x} is unknown here", queue.name));
+                }
+                self.painter = painter;
+            }
         }
         size
     }

@@ -1,0 +1,18 @@
+[package]
+name = "metal"
+version = "0.1.0"
+edition = "2021"
+description = "Draws what Metal asks for on an RX 7600, and a made-up RX 7600 that really draws, to test it"
+license = "BSD-3-Clause"
+
+[dependencies]
+bench = { path = "../bench" }
+shader = { path = "../shader" }
+rustix = { version = "1.1", features = ["fs", "mm"] }
+
+[profile.release]
+debug = 1
+lto = "fat"
+codegen-units = 1
+
+[workspace]

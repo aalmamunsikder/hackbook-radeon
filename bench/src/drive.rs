@@ -23,7 +23,7 @@ pub fn drive(card: &mut Card, words: &[&str]) -> Result<ExitStatus> {
     let (mut line, theirs) = UnixStream::pair()?;
     let mut program = Command::new(words[0]).args(&words[1..]).stdin(Stdio::from(OwnedFd::from(theirs)))
         .env("CARD_MEMORY", own(card.memory().expect("a card with memory"))).env("PC_MEMORY", own(&memory)).spawn()?;
-    let pc = Pc { shared: vec![Shared { address: PC, size: PC_SIZE, offset: 0, file: Some(memory) }], bells: Vec::new() };
+    let pc = Pc { shared: vec![Shared { address: PC, size: PC_SIZE, offset: 0, file: Some(std::sync::Arc::new(memory)) }], bells: Vec::new() };
     let mut question = [0; 16];
     let mut drawer = [const { None }; 4]; // screens that are not plugged in
     loop {

@@ -223,9 +223,16 @@ pub fn compile(goal: &Goal, text: &str, library: Option<&[u8]>, passes: &str) ->
 pub struct Reader(P);
 impl Reader {
     pub fn new() -> Reader {
+        Reader::with(CARD.features)
+    }
+    /// Also reads code that uses both halves of a register for numbers of their own, as Mesa's does (and ours doesn't).
+    pub fn halves() -> Reader {
+        Reader::with("+real-true16")
+    }
+    fn with(features: &str) -> Reader {
         begin();
         // SAFETY: plain call with texts that live long enough.
-        Reader(unsafe { LLVMCreateDisasmCPUFeatures(c(CARD.triple).as_ptr(), c(CARD.cpu).as_ptr(), c(CARD.features).as_ptr(), null_mut(), 0 as c_uint as c_int, null(), null()) })
+        Reader(unsafe { LLVMCreateDisasmCPUFeatures(c(CARD.triple).as_ptr(), c(CARD.cpu).as_ptr(), c(features).as_ptr(), null_mut(), 0 as c_uint as c_int, null(), null()) })
     }
     /// The instruction at the start of `code`, and its length in bytes.
     pub fn read(&self, code: &[u8]) -> Option<(String, usize)> {

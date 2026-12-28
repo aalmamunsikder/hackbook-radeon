@@ -1,6 +1,6 @@
 //! Reads, filters and writes pictures as the card's texture unit does, from the same descriptions in memory that the card gets.
-//! Both sides of the comparison use this file, so its answers are checked by hand-made tests below. How a real card lays out the
-//! smaller sizes of a picture in memory is not shown here: they stand one after another.
+//! Both sides of the comparison use this file, so its answers are checked by hand-made tests below. Pictures lie in memory as the
+//! card has them when they are flat (all rows one after another); only those with several samples stand in an order of their own.
 use crate::half;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -25,41 +25,77 @@ pub struct Texture {
     pub format: u32,
     pub shape: Shape,
     pub swizzle: [u32; 4],
+    /// Pixels from one row to the next, if it isn't what fits the width. Only for flat pictures with one size.
+    pub row: u32,
+    /// The first size that counts; `size` is that of the biggest one all the same.
+    pub first: u32,
+    /// How many sizes the picture has in memory, also those that this description leaves out.
+    pub most: u32,
+    /// The first layer that counts; `size` counts from the very first one all the same.
+    pub under: u32,
 }
 
-const FORMATS: [(u32, &[u32], char); 25] = [
+/// The numbers are AMD's (LLVM's disassembler names them), the bits begin with the lowest.
+const FORMATS: [(u32, &[u32], char); 43] = [
     (1, &[8], 'u'),
+    (2, &[8], 's'),
     (5, &[8], 'U'),
+    (6, &[8], 'S'),
     (7, &[16], 'u'),
+    (8, &[16], 's'),
     (11, &[16], 'U'),
+    (12, &[16], 'S'),
     (13, &[16], 'f'),
     (14, &[8, 8], 'u'),
     (15, &[8, 8], 's'),
     (18, &[8, 8], 'U'),
+    (19, &[8, 8], 'S'),
     (20, &[32], 'U'),
     (21, &[32], 'S'),
     (22, &[32], 'f'),
-    (28, &[16, 16], 'U'),
+    (23, &[16, 16], 'u'),
+    (24, &[16, 16], 's'),
+    (27, &[16, 16], 'U'),
+    (28, &[16, 16], 'S'),
     (29, &[16, 16], 'f'),
+    (30, &[11, 11, 10], 'f'),
     (36, &[10, 10, 10, 2], 'u'),
+    (40, &[10, 10, 10, 2], 'U'),
     (42, &[8, 8, 8, 8], 'u'),
     (43, &[8, 8, 8, 8], 's'),
     (46, &[8, 8, 8, 8], 'U'),
     (47, &[8, 8, 8, 8], 'S'),
     (48, &[32, 32], 'U'),
+    (49, &[32, 32], 'S'),
     (50, &[32, 32], 'f'),
     (51, &[16, 16, 16, 16], 'u'),
+    (52, &[16, 16, 16, 16], 's'),
+    (55, &[16, 16, 16, 16], 'U'),
+    (56, &[16, 16, 16, 16], 'S'),
     (57, &[16, 16, 16, 16], 'f'),
+    (58, &[32, 32, 32], 'U'),
+    (59, &[32, 32, 32], 'S'),
+    (60, &[32, 32, 32], 'f'),
     (61, &[32, 32, 32, 32], 'U'),
     (62, &[32, 32, 32, 32], 'S'),
     (63, &[32, 32, 32, 32], 'f'),
+    (68, &[5, 6, 5], 'u'),
 ];
 const SRGB: u32 = 66;
 
 /// How the bits of a pixel are split, and what they are: u from 0 to 1, s from -1 to 1, U and S whole numbers, f with a point.
 pub fn format(number: u32) -> Option<(&'static [u32], char)> {
-    let number = if number == SRGB { 42 } else { number };
-    FORMATS.iter().find(|(n, ..)| *n == number).map(|&(_, bits, kind)| (bits, kind))
+    // which line of the table: asked for each pixel, so nobody searches
+    static LINES: [u8; 256] = {
+        let (mut lines, mut i) = ([u8::MAX; 256], 0);
+        while i < FORMATS.len() {
+            lines[FORMATS[i].0 as usize] = i as u8;
+            i += 1;
+        }
+        lines[SRGB as usize] = lines[42];
+        lines
+    };
+    FORMATS.get(*LINES.get(number as usize)? as usize).map(|&(_, bits, kind)| (bits, kind))
 }
 
 fn linear(x: f64) -> f64 {
@@ -71,6 +107,9 @@ fn srgb(x: f64) -> f64 {
 
 /// A pixel's bytes as four words of 32 bits.
 pub fn unpack(number: u32, data: &[u8]) -> [u32; 4] {
+    if let (42, &[r, g, b, a, ..]) = (number, data) {
+        return [r, g, b, a].map(|x| (x as f64 / 255.0).to_bits_32());
+    }
     let Some((bits, kind)) = format(number) else { return [0; 4] };
     let one = if matches!(kind, 'U' | 'S') { 1 } else { 1f32.to_bits() };
     let (mut all, mut at) = ([0, 0, 0, one], 0);
@@ -85,6 +124,8 @@ pub fn unpack(number: u32, data: &[u8]) -> [u32; 4] {
             }
             's' => (signed as f64 / ((1u64 << (n - 1)) - 1) as f64).max(-1.0).to_bits_32(),
             'f' if n == 16 => half::to(raw as u16).to_bits(),
+            // the same without a sign, and with a shorter end
+            'f' if n < 16 => half::to((raw << (15 - n)) as u16).to_bits(),
             'S' => signed as u32,
             _ => raw,
         };
@@ -114,6 +155,7 @@ pub fn pack(number: u32, value: [u32; 4]) -> Vec<u8> {
             }
             's' => (float.clamp(-1.0, 1.0) * ((1u64 << (n - 1)) - 1) as f64).round_ties_even() as i32 as u32,
             'f' if n == 16 => half::from(f32::from_bits(x)) as u32,
+            'f' if n < 16 => if float > 0.0 { half::toward_zero(f32::from_bits(x)) as u32 >> (15 - n) } else { 0 },
             'U' if n < 32 => x.min((1 << n) - 1),
             'S' if n < 32 => (x as i32).clamp(-(1 << (n - 1)), (1 << (n - 1)) - 1) as u32,
             _ => x,
@@ -147,10 +189,10 @@ impl Texture {
         let swizzle = self.swizzle.iter().enumerate().fold(0, |all, (i, s)| all | s << (3 * i));
         [
             (self.base >> 8) as u32,
-            (self.base >> 40) as u32 & 0xff | (self.levels - 1) << 16 | self.format << 20 | (w & 3) << 30,
+            (self.base >> 40) as u32 & 0xff | (self.most - 1) << 16 | self.format << 20 | (w & 3) << 30,
             w >> 2 | h << 14,
-            swizzle | (self.levels - 1) << 16 | kind << 28,
-            d,
+            swizzle | self.first << 12 | (self.first + self.levels - 1) << 16 | kind << 28,
+            if self.row > 0 { self.row - 1 } else if matches!(self.shape, D1 | D2 | D2Samples) { 0 } else { d } | self.under << 16,
             4 << 20,
             0,
             0,
@@ -168,13 +210,20 @@ impl Texture {
             15 => D2ArraySamples,
             _ => return None,
         };
+        // a flat picture has no depth: the same bits say how long a row is
+        let flat = matches!(shape, D1 | D2 | D2Samples);
+        let under = if shape == D3 { 0 } else { words[4] >> 16 & 0x1fff };
         Some(Texture {
             base: ((words[1] as u64 & 0xff) << 32 | words[0] as u64) << 8,
-            size: [(words[1] >> 30 | (words[2] & 0xfff) << 2) + 1, (words[2] >> 14 & 0x3fff) + 1, (words[4] & 0x1fff) + 1],
-            levels: (words[3] >> 16 & 15) + 1,
+            size: [(words[1] >> 30 | (words[2] & 0xfff) << 2) + 1, (words[2] >> 14 & 0x3fff) + 1, if flat { under + 1 } else { (words[4] & 0x1fff) + 1 }],
+            levels: ((words[3] >> 16 & 15) + 1).saturating_sub(words[3] >> 12 & 15).max(1),
             format: words[1] >> 20 & 0xff,
             shape,
             swizzle: [0, 3, 6, 9].map(|at| words[3] >> at & 7),
+            row: if flat && under == 0 && words[4] & 0x3fff != 0 { (words[4] & 0x3fff) + 1 } else { 0 },
+            first: words[3] >> 12 & 15,
+            most: (words[1] >> 16 & 15) + 1,
+            under,
         })
     }
     fn samples(&self) -> bool {
@@ -182,33 +231,47 @@ impl Texture {
     }
     /// Width, height, and depth or number of layers at one size.
     pub fn extent(&self, level: u32) -> [u32; 3] {
+        let [w, h, d] = self.whole_extent(self.first + level);
+        [w, h, d.saturating_sub(self.under).max(1)]
+    }
+    fn whole_extent(&self, level: u32) -> [u32; 3] {
         let small = |x: u32| (x >> level).max(1);
         [small(self.size[0]), if self.shape == D1Array { 1 } else { small(self.size[1]) }, if self.shape == D3 { small(self.size[2]) } else { self.size[2] }]
     }
-    fn level_bytes(&self, level: u32) -> (u64, u64) {
-        let [w, h, d] = self.extent(level);
-        let row = (w as u64 * self.bytes()).next_multiple_of(256);
-        (row, row * h as u64 * d as u64)
+    /// Bytes of a row, and how many rows there are, at one size.
+    pub fn rows(&self, level: u32) -> (u64, u64) {
+        let size = |i: usize| (self.size[i] as u64).div_ceil(1 << level);
+        let row = size(0).max(if level == 0 { self.row as u64 } else { 0 }) * self.bytes();
+        (row.next_multiple_of(256), if self.shape == D1Array { 1 } else { size(1) })
+    }
+    /// Where a size begins in a layer: the smallest comes first.
+    pub fn start(&self, level: u32) -> u64 {
+        (level + 1..self.most).map(|level| self.rows(level).0 * self.rows(level).1).sum()
+    }
+    /// From one layer to the next: each has all its sizes together.
+    pub fn step(&self) -> u64 {
+        self.start(0) + self.rows(0).0 * self.rows(0).1
     }
     pub fn total(&self) -> u64 {
         if self.samples() {
-            return self.level_bytes(0).1 << (self.levels - 1);
+            return (self.rows(0).0 * self.rows(0).1 * self.size[2] as u64) << (self.levels - 1);
         }
-        (0..self.levels).map(|level| self.level_bytes(level).1).sum()
+        self.step() * self.size[2] as u64
     }
     /// Where a pixel stands. For pictures with several samples per pixel, `level` is the sample.
     pub fn place(&self, x: i64, y: i64, z: i64, level: u32) -> Option<u64> {
-        let size = if self.samples() { 0 } else { level };
+        let size = if self.samples() { 0 } else { self.first + level };
         if level >= if self.samples() { 1 << (self.levels - 1) } else { self.levels } {
             return None;
         }
-        let [w, h, d] = self.extent(size);
-        if x < 0 || y < 0 || z < 0 || x >= w as i64 || y >= h as i64 || z >= d as i64 {
+        let z = z + self.under as i64;
+        let [w, h, d] = self.whole_extent(size);
+        if x < 0 || y < 0 || z < self.under as i64 || x >= w as i64 || y >= h as i64 || z >= d as i64 {
             return None;
         }
-        let start = if self.samples() { self.level_bytes(0).1 * level as u64 } else { (0..level).map(|level| self.level_bytes(level).1).sum() };
-        let (row, _) = self.level_bytes(size);
-        Some(self.base + start + row * (z as u64 * h as u64 + y as u64) + x as u64 * self.bytes())
+        let (row, rows) = self.rows(size);
+        let start = if z == 0 && self.most == 1 && !self.samples() { 0 } else if self.samples() { row * rows * (self.size[2] as u64 * level as u64 + z as u64) } else { self.step() * z as u64 + self.start(size) };
+        Some(self.base + start + row * y as u64 + x as u64 * self.bytes())
     }
     fn swizzled(&self, all: [u32; 4]) -> [u32; 4] {
         let one = if self.whole() { 1 } else { 1f32.to_bits() };
@@ -312,7 +375,7 @@ impl Texture {
         }
     }
     fn layer(&self, ask: &Ask) -> i64 {
-        if matches!(self.shape, D1Array | D2Array | Cube) { (ask.layer.round_ties_even() as i64).clamp(0, self.size[2] as i64 - 1) } else { 0 }
+        if matches!(self.shape, D1Array | D2Array | Cube) { (ask.layer.round_ties_even() as i64).clamp(0, (self.size[2] as i64 - 1 - self.under as i64).max(0)) } else { 0 }
     }
     unsafe fn pixel(&self, sampler: &Sampler, at: [i64; 3], layer: i64, level: u32, compare: Option<f32>) -> [f32; 4] {
         let size = self.extent(level);
@@ -427,7 +490,7 @@ mod tests {
     fn picture(data: &mut Vec<u64>) -> Texture {
         data.resize(256, 0);
         let base = (data.as_ptr() as u64).next_multiple_of(256);
-        let t = Texture { base, size: [4, 2, 1], levels: 3, format: 22, shape: D2, swizzle: [4, 0, 0, 1] };
+        let t = Texture { base, size: [4, 2, 1], levels: 3, format: 22, shape: D2, swizzle: [4, 0, 0, 1], row: 0, first: 0, most: 3, under: 0 };
         for level in 0..3 {
             for y in 0..t.extent(level)[1] as i64 {
                 for x in 0..t.extent(level)[0] as i64 {

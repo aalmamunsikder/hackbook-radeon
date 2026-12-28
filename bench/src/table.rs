@@ -66,7 +66,8 @@ pub fn build(parts: &[Part], shape: [u32; 4]) -> Vec<u8> {
     let size = (list.len() as u16).to_le_bytes();
     list[6..8].copy_from_slice(&size);
 
-    let mut words = [0u32; 22];
+    // the second half is what all cards of this family have
+    let mut words = [0, 0, 0, 0, 16, 1024, 32, 32, 1792, 1024, 1, 32, 16, 32, 64, 1, 0, 2, 4, 0, 0, 0];
     (words[0], words[16], words[1], words[3]) = (shape[0], shape[1], shape[2], shape[3]);
     let mut graphics = Vec::new();
     graphics.extend(0x4347u32.to_le_bytes());

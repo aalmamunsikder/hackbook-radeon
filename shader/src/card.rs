@@ -2,7 +2,7 @@
 //! LLVM's disassembler and follows AMD's published description of RDNA 3. It has no notion of time: whether the code waits where it
 //! must, only a real card can show.
 use crate::{half, llvm, texture, texture::Texture, translate::Code};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 pub const LANES: usize = 32;
 const VCC: usize = 106;
@@ -37,6 +37,8 @@ struct Operand {
     count: usize,
     minus: bool,
     size: bool,
+    /// Only its upper half, as v0.h.
+    high: bool,
 }
 
 type Function = fn([u64; 3]) -> u64;
@@ -79,7 +81,16 @@ pub struct Program {
 
 /// Memory that the shader may touch.
 #[derive(Clone, Debug, Default)]
-pub struct Memory(pub Vec<(u64, u64)>, pub Option<Watch>);
+pub struct Memory<'a>(pub Vec<(u64, u64)>, pub Option<Watch>, pub Option<&'a dyn Far>);
+/// Memory with addresses of its own, as a whole card has it: it says where in this program the bytes really stand.
+pub trait Far: Sync + std::fmt::Debug {
+    /// The place of a byte, and how many follow in a row. None: there is no memory.
+    fn reach(&self, at: u64) -> Option<(*mut u8, usize)>;
+    /// The same for a whole picture, which must then stand in a row.
+    fn row(&self, at: u64, size: u64) -> Option<*mut u8>;
+}
+/// Changes that must not come between each other, when several threads of this PC run one shader.
+static ATOMIC: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Notices when threads get in each other's way: one writes what another reads or writes.
 #[derive(Clone, Debug, Default)]
 pub struct Watch {
@@ -89,7 +100,7 @@ pub struct Watch {
 }
 /// Not a certain thread, or an access that takes care of itself.
 const NOBODY: u32 = u32::MAX;
-impl Memory {
+impl Memory<'_> {
     fn note(&self, at: u64, size: usize, who: u32, writes: bool) {
         let Some(watch) = self.1.as_ref().filter(|_| who != NOBODY) else { return };
         let mut seen = watch.seen.borrow_mut();
@@ -107,7 +118,25 @@ impl Memory {
     fn check(&self, at: u64, size: u64) -> Result<(), String> {
         if self.0.iter().any(|&(start, length)| at >= start && at + size <= start + length) { Ok(()) } else { Err(format!("reaches memory that isn't its own, at {at:x}")) }
     }
+    /// Copies between `data` and memory with addresses of its own.
+    fn far(&self, far: &dyn Far, at: u64, data: *mut u8, size: usize, writes: bool) -> Result<(), String> {
+        let mut done = 0;
+        while done < size {
+            let (place, row) = far.reach(at + done as u64).ok_or_else(|| format!("reaches for {:x}, where no memory is", at + done as u64))?;
+            let step = row.min(size - done);
+            // SAFETY: `reach` promises `row` bytes at the place, and `data` has `size` bytes.
+            unsafe {
+                if writes { std::ptr::copy_nonoverlapping(data.add(done), place, step) } else { std::ptr::copy_nonoverlapping(place, data.add(done), step) }
+            }
+            done += step;
+        }
+        Ok(())
+    }
     fn read(&self, at: u64, size: usize, who: u32) -> Result<[u8; 64], String> {
+        if let Some(far) = self.2 {
+            let mut data = [0; 64];
+            return self.far(far, at, data.as_mut_ptr(), size, false).map(|_| data);
+        }
         self.check(at, size as u64)?;
         self.note(at, size, who, false);
         let mut data = [0; 64];
@@ -116,6 +145,9 @@ impl Memory {
         Ok(data)
     }
     fn write(&self, at: u64, data: &[u8], who: u32) -> Result<(), String> {
+        if let Some(far) = self.2 {
+            return self.far(far, at, data.as_ptr().cast_mut(), data.len(), true);
+        }
         self.check(at, data.len() as u64)?;
         self.note(at, data.len(), who, true);
         // SAFETY: as above.
@@ -133,6 +165,7 @@ pub struct Export {
     pub words: Vec<[u32; 4]>,
 }
 
+pub type Corners = Vec<[[u32; 3]; 4]>;
 pub struct Wave {
     pub s: [u32; 128],
     pub v: Vec<[u32; LANES]>,
@@ -141,8 +174,8 @@ pub struct Wave {
     flush: bool,
     scratch: Vec<Vec<u8>>,
     pub exports: Vec<Export>,
-    /// The three corners' values: number, then word.
-    pub corners: Vec<[[u32; 3]; 4]>,
+    /// The three corners' values: number, then word. For each four pixels, or once if they are the same for all.
+    pub corners: Vec<Arc<Corners>>,
     pub steps: u64,
     /// Number of its first thread among all.
     pub who: u32,
@@ -463,6 +496,21 @@ fn lanes(name: &str) -> Option<(Ty, [Ty; 3], Function)> {
                 all | byte << (8 * i)
             })
         }),
+        "v_not_b16" => same!(B16, |a| !a[0]),
+        "v_cvt_pk_rtz_f16_f32" => (B32, [F32; 3], |a| (half::toward_zero(f(a[0])) as u64) | (half::toward_zero(f(a[1])) as u64) << 16),
+        "v_cvt_pk_norm_u16_f32" | "v_cvt_pknorm_u16_f32" => (B32, [F32; 3], |a| {
+            let one = |x: u64| (f(x).clamp(0.0, 1.0) as f64 * 65535.0).round_ties_even() as u64;
+            one(a[0]) | one(a[1]) << 16
+        }),
+        "v_cvt_pk_norm_i16_f32" | "v_cvt_pknorm_i16_f32" => (B32, [F32; 3], |a| {
+            let one = |x: u64| (f(x).clamp(-1.0, 1.0) as f64 * 32767.0).round_ties_even() as i64 as u16 as u64;
+            one(a[0]) | one(a[1]) << 16
+        }),
+        "v_cvt_pk_u16_u32" => (B32, [B32; 3], |a| a[0].min(0xffff) | a[1].min(0xffff) << 16),
+        "v_cvt_pk_i16_i32" => (B32, [B32; 3], |a| {
+            let one = |x: u64| (x as i32).clamp(-32768, 32767) as u16 as u64;
+            one(a[0]) | one(a[1]) << 16
+        }),
         "v_pack_b32_f16" => (B32, [B16; 3], |a| a[0] | a[1] << 16),
         _ => return None,
     })
@@ -556,7 +604,9 @@ fn operand(text: &str) -> Option<Operand> {
             text = rest.trim_end_matches(')');
         }
     }
-    let make = |place, count| Some(Operand { place, count, minus, size });
+    let (half, high) = (text.strip_suffix(".l").or(text.strip_suffix(".h")).filter(|_| text.starts_with('v') || text.starts_with('s')), text.ends_with(".h"));
+    let text = half.unwrap_or(text);
+    let make = |place, count| Some(Operand { place, count, minus, size, high: high && half.is_some() });
     let row = |rest: &str| -> Option<(usize, usize)> {
         match rest.strip_prefix('[') {
             Some(row) => {
@@ -680,6 +730,30 @@ impl Program {
         let mode = [0xb848, 0xb028, 0xb228].iter().find_map(|r| registers.get(r)).map_or(0xc0, |value| value >> 12 & 0xff);
         Ok(Program { steps, index, hole: usize::MAX.into(), flush: mode >> 4 & 3 == 0, tell: std::env::var_os("SHADER_STEPS").is_some(), registers, base, _bytes: bytes })
     }
+    /// Reads a shader out of the card's memory, where nobody says how long it is. `settings`: the first register that describes it.
+    pub fn found(bytes: &[u8], base: u64, settings: u32) -> Program {
+        let reader = llvm::Reader::halves();
+        let (mut at, mut steps, mut index, mut ends) = (0, Vec::new(), HashMap::new(), 0);
+        while let Some((text, size)) = bytes.get(at..).filter(|rest| rest.len() >= 4 && ends < 5).and_then(|rest| reader.read(rest)) {
+            let text = text.replace('\t', " ");
+            ends = if text.starts_with("s_code_end") { ends + 1 } else { 0 };
+            let Ok(parts) = text.split(" :: ").map(part).collect::<Result<Vec<_>, _>>() else {
+                // stays unknown until somebody runs into it
+                index.insert(at, steps.len());
+                steps.push(Step { at, size, parts: vec![Part { name: text.clone(), act: Act::Other, args: Vec::new(), words: HashMap::new() }], text, seen: false.into() });
+                at += size;
+                continue;
+            };
+            index.insert(at, steps.len());
+            steps.push(Step { at, size, text, parts, seen: false.into() });
+            at += size;
+        }
+        if ends < 5 {
+            let words = bytes[at..].chunks_exact(4).take(5).map(|word| format!("{:08x}", u32::from_le_bytes(word.try_into().unwrap()))).collect::<Vec<_>>().join(" ");
+            steps.push(Step { at, size: 4, text: format!("nothing that LLVM can read: {words}"), parts: vec![Part { name: "?".into(), act: Act::Other, args: Vec::new(), words: HashMap::new() }], seen: false.into() });
+        }
+        Program { steps, index, hole: usize::MAX.into(), flush: settings >> 16 & 3 == 0, tell: std::env::var_os("SHADER_STEPS").is_some(), registers: HashMap::new(), base, _bytes: Vec::new() }
+    }
     /// For each instruction a 1 if it has done something. Hints and waits don't count, nor what stands behind the end.
     pub fn reached(&self) -> String {
         let real = self.steps.iter().filter(|step| !["s_code_end", "s_delay", "s_wait", "s_nop", "s_clause"].iter().any(|word| step.text.starts_with(word)));
@@ -699,6 +773,10 @@ impl Program {
     }
     pub fn len(&self) -> usize {
         self.steps.len()
+    }
+    /// Bytes from the first instruction to the last.
+    pub fn size(&self) -> usize {
+        self.steps.last().map_or(0, |step| step.at + step.size)
     }
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty()
@@ -726,6 +804,7 @@ impl Wave {
     }
     /// The bits of an operand, as its kind of number.
     fn value(&self, operand: &Operand, ty: Ty, lane: usize, high: bool) -> u64 {
+        let high = high || operand.high;
         let raw = match (operand.place, ty) {
             (Place::Float(x), F64 | B64) => x.to_bits(),
             (Place::Float(x), F16 | B16) => half::from(x as f32) as u64,
@@ -856,7 +935,7 @@ impl Wave {
         all
     }
     fn lanes(&mut self, part: &Part, out: Ty, into: [Ty; 3], function: Function) -> Result<(), String> {
-        let high = matches!(out, F16 | B16) && part.words.get("op_sel").is_some_and(|bits| bits.split(',').nth(part.args.len() - 1) == Some("1"));
+        let high = part.args[0].high || matches!(out, F16 | B16) && part.words.get("op_sel").is_some_and(|bits| bits.split(',').nth(part.args.len() - 1) == Some("1"));
         let mut done = [0u64; LANES];
         let turn = part.words.get("quad_perm").map(|list| list.split(',').filter_map(|n| n.parse::<usize>().ok()).collect::<Vec<_>>());
         for lane in self.threads() {
@@ -920,6 +999,9 @@ impl Wave {
         }
         let args = &part.args;
         let raw = |wave: &Wave, i: usize, lane: usize| wave.value(&args[i], B32, lane, false) as u32;
+        if name.starts_with("buffer_") && !name.contains("_format_") && !name.ends_with("_inv") {
+            return self.buffer(part, memory).map(|_| None);
+        }
         match name {
             "buffer_gl0_inv" | "buffer_gl1_inv" => {}
             "buffer_load_format_xyzw" | "buffer_load_format_xyz" | "buffer_load_format_xy" | "buffer_load_format_x" | "buffer_store_format_xyzw" => {
@@ -947,24 +1029,6 @@ impl Wave {
                     }
                 }
             }
-            "buffer_store_b128" => {
-                // values for the fragment shader: 32 threads' first words, then their second words...
-                let four = self.described(&args[2])?;
-                let base = (four[1] as u64 & 0xffff) << 32 | four[0] as u64;
-                if four[1] >> 30 != 3 || four[3] >> 21 & 3 != 2 || !part.words.contains_key("idxen") {
-                    return Err("a buffer with another order".into());
-                }
-                let more = part.words.get("offset").map_or(0, |n| n.parse::<u64>().unwrap_or(0));
-                for lane in self.threads() {
-                    let index = raw(self, 1, lane) as u64;
-                    let start = base + self.word(args[3].place, 0, lane) as u64;
-                    for i in 0..4 {
-                        // each piece of 16 bytes for 32 threads stands together
-                        let at = start + (more / 16) * 16 * 32 + index % 32 * 16 + i * 4;
-                        memory.write(at, &self.word(args[0].place, i as usize, lane).to_le_bytes(), self.who + lane as u32)?;
-                    }
-                }
-            }
             "exp" => {
                 let text = step.text.trim_start_matches("exp ").trim();
                 let target = text.split(' ').next().unwrap_or("").to_string();
@@ -978,12 +1042,15 @@ impl Wave {
                 let text = step.text.split("attr").nth(1).ok_or("no value")?;
                 let (number, word) = text.split_once('.').ok_or("no value")?;
                 let word = "xyzw".find(&word[..1]).ok_or("no value")?;
-                let corners = self.corners.get(number.parse::<usize>().map_err(|e| e.to_string())?).ok_or("a value that the vertex shader doesn't give")?[word];
-                let [a, b, c] = corners.map(f32::from_bits);
-                let four = [corners[0], (b - a).to_bits(), (c - a).to_bits(), 0];
+                let number = number.parse::<usize>().map_err(|e| e.to_string())?;
                 let Place::V(to) = args[0].place else { return Err("no register".into()) };
-                for lane in self.threads() {
-                    self.v[to][lane] = four[lane & 3];
+                for four in (0..LANES).step_by(4).filter(|four| self.s[EXEC] >> four & 15 != 0) {
+                    let corners = self.corners.get(four / 4).or(self.corners.first()).and_then(|corners| corners.get(number)).ok_or("a value that the vertex shader doesn't give")?[word];
+                    let [a, b, c] = corners.map(f32::from_bits);
+                    let words = [corners[0], (b - a).to_bits(), (c - a).to_bits(), 0];
+                    for lane in (four..four + 4).filter(|lane| self.s[EXEC] >> lane & 1 == 1) {
+                        self.v[to][lane] = words[lane & 3];
+                    }
                 }
             }
             "v_interp_p10_f32" | "v_interp_p2_f32" => {
@@ -1004,7 +1071,7 @@ impl Wave {
                 let ty = if name.ends_with("16") { B16 } else { B32 };
                 for lane in self.threads() {
                     let value = self.value(&args[if mask >> lane & 1 == 1 { 2 } else { 1 }], ty, lane, false);
-                    self.set_v(args[0].place, ty, lane, value, false);
+                    self.set_v(args[0].place, ty, lane, value, args[0].high);
                 }
             }
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
@@ -1106,6 +1173,72 @@ impl Wave {
         Ok(None)
     }
 
+    /// Memory behind a description of four words.
+    fn buffer(&mut self, part: &Part, memory: &Memory) -> Result<(), String> {
+        let args = &part.args;
+        let four = self.described(&args[2])?;
+        let (base, stride, count) = ((four[1] as u64 & 0xffff) << 32 | four[0] as u64, (four[1] >> 16 & 0x3fff) as u64, four[2] as u64);
+        let (indexed, moved) = (part.words.contains_key("idxen"), part.words.contains_key("offen"));
+        let fixed = part.words.get("offset").map_or(0, |n| n.parse::<u64>().unwrap_or(0));
+        let start = args.get(3).map_or(0, |o| self.word(o.place, 0, 0)) as u64;
+        let rest = part.name.trim_start_matches("buffer_");
+        let (load, atomic) = (rest.starts_with("load_"), rest.starts_with("atomic_"));
+        let kind = rest.trim_start_matches("load_").trim_start_matches("store_").trim_start_matches("d16_").trim_start_matches("hi_");
+        let (words, bytes) = match kind {
+            "u8" | "i8" | "b8" => (1, 1),
+            "u16" | "i16" | "b16" => (1, 2),
+            one => (one.strip_prefix('b').and_then(|n| n.parse::<usize>().ok()).map_or(1, |n| n / 32), 4),
+        };
+        let (short, high) = (rest.contains("d16_"), rest.contains("d16_hi_"));
+        for lane in self.threads() {
+            let index = if indexed { self.word(args[1].place, 0, lane) as u64 } else { 0 };
+            let far = fixed + if moved { self.word(args[1].place, indexed as usize, lane) as u64 } else { 0 };
+            let size = (words * bytes) as u64;
+            let there = match four[3] >> 28 & 3 {
+                0 => index < count && (stride == 0 || far + size <= stride),
+                1 => index < count,
+                2 => count != 0,
+                _ => far + size + index * stride <= count,
+            };
+            let who = self.who + lane as u32;
+            let place = |i: u64| {
+                let far = far + i;
+                base + start + if four[1] >> 30 != 0 {
+                    // the values of several threads stand side by side, some bytes of each
+                    let (piece, beside) = ([4, 4, 8, 16][(four[1] >> 30) as usize], 8 << (four[3] >> 21 & 3));
+                    ((index / beside) * stride + far / piece * piece) * beside + index % beside * piece + far % piece
+                } else {
+                    index * stride + far
+                }
+            };
+            if atomic {
+                let _alone = ATOMIC.lock();
+                let old = if there { u32::from_le_bytes(memory.read(place(0), 4, NOBODY)?[..4].try_into().unwrap()) } else { 0 };
+                let what = rest.trim_start_matches("atomic_");
+                let value = changed(what, old, self.word(args[0].place, 0, lane), if what.starts_with("cmpswap") { self.word(args[0].place, 1, lane) } else { 0 })?;
+                if there {
+                    memory.write(place(0), &value.to_le_bytes(), NOBODY)?;
+                }
+                if part.words.contains_key("glc") {
+                    self.set_v(args[0].place, B32, lane, old as u64, false);
+                }
+                continue;
+            }
+            for i in 0..words {
+                let at = place((i * 4) as u64);
+                if load {
+                    let word = if there { u32::from_le_bytes(memory.read(at, bytes, who)?[..4].try_into().unwrap()) } else { 0 };
+                    let word = match kind { "i8" => word as i8 as i32 as u32, "i16" => word as i16 as i32 as u32, _ => word };
+                    self.set_v(shift(args[0].place, i), if short { B16 } else { B32 }, lane, word as u64, high);
+                } else if there {
+                    let word = self.word(args[0].place, i, lane) >> if high { 16 } else { 0 };
+                    memory.write(at, &word.to_le_bytes()[..bytes], who)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn described(&self, operand: &Operand) -> Result<[u32; 4], String> {
         match operand.place {
             Place::S(i) => Ok([self.s[i], self.s[i + 1], self.s[i + 2], self.s[i + 3]]),
@@ -1161,6 +1294,20 @@ impl Wave {
             }
             return Ok(None);
         }
+        if let Some(size) = name.strip_prefix("s_buffer_load_b") {
+            let count = size.parse::<usize>().map_err(|e| e.to_string())? / 32;
+            let four = self.described(&args[1])?;
+            let (base, stride) = ((four[1] as u64 & 0xffff) << 32 | four[0] as u64, (four[1] >> 16 & 0x3fff) as u64);
+            let far = x(self, 2) as u64 + part.words.get("offset").map_or(0, |n| u64::from_str_radix(n.trim_start_matches("0x"), 16).unwrap_or(0));
+            let end = if stride == 0 { four[2] as u64 } else { stride * four[2] as u64 };
+            for i in 0..count {
+                let at = (far & !3) + i as u64 * 4;
+                // outside of the buffer there are zeros
+                let word = if at + 4 <= end { u32::from_le_bytes(memory.read(base + at, 4, NOBODY)?[..4].try_into().unwrap()) } else { 0 };
+                self.set_s(args[0].place, i, word);
+            }
+            return Ok(None);
+        }
         if let Some(rest) = name.strip_prefix("s_cmp") {
             let (rest, k) = rest.strip_prefix('k').map_or((rest, false), |rest| (rest, true));
             let (how, ty) = rest[1..].split_once('_').ok_or("no comparison")?;
@@ -1211,7 +1358,7 @@ impl Wave {
         };
         let (sa, sb) = (a as i32, b as i32);
         match name {
-            "s_nop" | "s_clause" | "s_delay_alu" | "s_set_inst_prefetch_distance" | "s_code_end" => {}
+            "s_nop" | "s_setprio" | "s_clause" | "s_delay_alu" | "s_set_inst_prefetch_distance" | "s_code_end" => {}
             "s_sendmsg" => {
                 if part.words["text"].contains("GS_ALLOC_REQ") {
                     self.messages.push(self.s[M0]);
@@ -1309,6 +1456,11 @@ impl Wave {
                 set(self, value, Some(value != 0));
             }
             "s_bfm_b32" => set(self, (((1u64 << (a & 31)) - 1) as u32) << (b & 31), None),
+            "s_bfm_b64" => {
+                let value = ((1u64 << (a & 63)) - 1) << (b & 63);
+                self.set_s(args[0].place, 0, value as u32);
+                self.set_s(args[0].place, 1, (value >> 32) as u32);
+            }
             "s_bitcmp0_b32" => self.scc = x(self, 0) >> (a & 31) & 1 == 0,
             "s_bitcmp1_b32" => self.scc = x(self, 0) >> (a & 31) & 1 == 1,
             "s_bitset0_b32" => set(self, x(self, 0) & !(1 << (a & 31)), None),
@@ -1395,27 +1547,11 @@ impl Wave {
                 Ok(())
             };
             if atomic {
+                let _alone = ATOMIC.lock();
                 let old = u32::from_le_bytes(get(self, at, 4, shared)?[..4].try_into().unwrap());
                 let new = self.word(args[data].place, 0, lane);
                 let what = rest.trim_start_matches("atomic_").replace("_rtn", "");
-                let value = match what.as_str() {
-                    "add_u32" => old.wrapping_add(new),
-                    "sub_u32" => old.wrapping_sub(new),
-                    "min_i32" => (old as i32).min(new as i32) as u32,
-                    "max_i32" => (old as i32).max(new as i32) as u32,
-                    "min_u32" => old.min(new),
-                    "max_u32" => old.max(new),
-                    "and_b32" => old & new,
-                    "or_b32" => old | new,
-                    "xor_b32" => old ^ new,
-                    "swap_b32" | "storexchg_b32" => new,
-                    "add_f32" => (f32::from_bits(old) + f32::from_bits(new)).to_bits(),
-                    "min_f32" => (least(f32::from_bits(old) as f64, f32::from_bits(new) as f64) as f32).to_bits(),
-                    "max_f32" => (most(f32::from_bits(old) as f64, f32::from_bits(new) as f64) as f32).to_bits(),
-                    "cmpswap_b32" => if old == self.word(args[data].place, 1, lane) { new } else { old },
-                    "cmpstore_b32" => if old == self.word(args[data + 1].place, 0, lane) { new } else { old },
-                    _ => return Err("an atomic instruction that the checker doesn't know".into()),
-                };
+                let value = changed(&what, old, new, if what.starts_with("cmpswap") { self.word(args[data].place, 1, lane) } else if what.starts_with("cmpstore") { self.word(args[data + 1].place, 0, lane) } else { 0 })?;
                 put(self, at, &value.to_le_bytes(), shared)?;
                 if back {
                     self.set_v(args[0].place, B32, lane, old as u64, false);
@@ -1464,8 +1600,19 @@ impl Wave {
         let address = args[1..first].iter().flat_map(|o| (0..o.count).map(move |i| (o.place, i))).collect::<Vec<_>>();
         let Place::S(at) = args[first].place else { unreachable!() };
         let words: [u32; 8] = self.s[at..at + 8].try_into().unwrap();
-        let picture = Texture::read(&words).ok_or("the words for the picture make no sense")?;
-        memory.check(picture.base, picture.total())?;
+        // no picture at all: it reads as zeros, and nothing can be written
+        static NOTHING: [u32; 64] = [0; 64];
+        let none = words == [0; 8];
+        if none && !name.starts_with("image_load") && !name.starts_with("image_sample") && !name.starts_with("image_gather") && name != "image_get_resinfo" {
+            return Ok(());
+        }
+        let nothing = Texture { base: NOTHING.as_ptr() as u64, size: [1; 3], levels: 1, format: 42, shape: texture::Shape::D2, swizzle: [0; 4], row: 0, first: 0, most: 1, under: 0 };
+        let mut picture = if none { nothing } else { Texture::read(&words).ok_or("the words for the picture make no sense")? };
+        match memory.2 {
+            _ if none => {}
+            Some(far) => picture.base = far.row(picture.base, picture.total()).ok_or_else(|| format!("a picture at {:x}, where no memory is", picture.base))? as u64,
+            None => memory.check(picture.base, picture.total())?,
+        }
         let sampler = args.get(first + 1).map(|o| self.described(o)).transpose()?.map(|four| texture::Sampler::read(&four));
         let mask = u32::from_str_radix(part.words.get("dmask").map_or("f", |m| m.trim_start_matches("0x")), 16).unwrap_or(15);
         let dim = part.words.get("dim").map_or("", |d| d.trim_start_matches("SQ_RSRC_IMG_"));
@@ -1606,6 +1753,26 @@ impl Wave {
         done.into_iter().for_each(|(lane, all)| write(self, lane, all));
         Ok(())
     }
+}
+/// What an atomic instruction makes of the old value.
+fn changed(what: &str, old: u32, new: u32, wanted: u32) -> Result<u32, String> {
+    Ok(match what {
+        "add_u32" => old.wrapping_add(new),
+        "sub_u32" => old.wrapping_sub(new),
+        "min_i32" => (old as i32).min(new as i32) as u32,
+        "max_i32" => (old as i32).max(new as i32) as u32,
+        "min_u32" => old.min(new),
+        "max_u32" => old.max(new),
+        "and_b32" => old & new,
+        "or_b32" => old | new,
+        "xor_b32" => old ^ new,
+        "swap_b32" | "storexchg_b32" => new,
+        "add_f32" => (f32::from_bits(old) + f32::from_bits(new)).to_bits(),
+        "min_f32" => (least(f32::from_bits(old) as f64, f32::from_bits(new) as f64) as f32).to_bits(),
+        "max_f32" => (most(f32::from_bits(old) as f64, f32::from_bits(new) as f64) as f32).to_bits(),
+        "cmpswap_b32" | "cmpstore_b32" => if old == wanted { new } else { old },
+        _ => return Err("an atomic instruction that the checker doesn't know".into()),
+    })
 }
 fn shift(place: Place, more: usize) -> Place {
     match place {

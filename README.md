@@ -20,7 +20,7 @@ Cards that macOS runs by itself (RX 6600, 6600 XT, 6800, 6800 XT, most 6900 XT) 
 
 macOS: only Sequoia so far, checked with 15.8.5. On any other version the driver does nothing.
 
-**RX 7000: in the making.** In a virtual Mac, our own driver starts a made-up RX 7600 and gives macOS its screens: it takes over the picture of the PC's start, sets other sizes, and runs two monitors, which can be pulled out and plugged in again. No real card has run it yet, and there is no Metal, so there is nothing to test for now.
+**RX 7000: in the making.** In a virtual Mac, our own driver starts a made-up RX 7600 and gives macOS its screens: it takes over the picture of the PC's start, sets other sizes, and runs two monitors, which can be pulled out and plugged in again. No real card has run it yet. Metal is separate for now: behind Apple's own forwarding part, our code draws the login screen, windows, a web page and simple 2D and 3D scenes of macOS on the made-up card. It isn't in the driver yet, so there is nothing to test for now.
 
 ## Test it
 
@@ -46,6 +46,8 @@ Boot arguments: `-radeonoff`, `-radeondbg`, `-radeonbeta`. `radeontrial=0x743f` 
 For the RX 7000, macOS lacks the display, power and Metal parts, so that is a driver of its own: `core/` is the part without anything of macOS in it ([how it starts the card and makes a picture](core/README.md)), `mac/` the driver around it, and `bench/` a made-up RX 7600 that QEMU gives to a virtual PC (`vfio-user-pci`). AMD's own Linux driver starts that made-up card as well, and ours is compared with it. Without a boot argument the driver only reads what chip it is. `hbr7000=1` starts the card, `=2` also takes over the picture, `=3` also sets sizes and lights more screens. It needs Lilu, because Apple's screen part is loaded after it ([mac/later.cpp](mac/later.cpp)). `bench forward` is a second made-up card: it stands behind Apple's own forwarding Metal part and writes down what macOS would have a card do.
 
 `shader/` turns Apple's compiled Metal shaders into code for the RX 7000, with LLVM. It also runs that code on the PC, step by step, and compares every number with the same shader on the PC's own processor: `cargo run --release -- compare <file.bc>...`. Apple's shaders aren't here; the tests use small ones of our own.
+
+`metal/` turns what Metal asks for into orders for the card, and it has a made-up card that really carries them out, pixel by pixel. `metal forward <socket> <folder>` does that for a virtual Mac, and AMD's own OpenGL driver in Linux draws on the same made-up card, to check it. WebGL, many games and compressed pictures don't work yet.
 
 ## Build it
 

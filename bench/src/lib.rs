@@ -7,6 +7,7 @@ pub mod forward;
 pub mod life;
 pub mod picture;
 pub mod rom;
+pub mod run;
 pub mod screens;
 pub mod table;
 pub mod wire;
