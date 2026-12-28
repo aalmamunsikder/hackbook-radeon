@@ -45,6 +45,8 @@ Boot arguments: `-radeonoff`, `-radeondbg`, `-radeonbeta`. `radeontrial=0x743f` 
 
 For the RX 7000, macOS lacks the display, power and Metal parts, so that is a driver of its own: `core/` is the part without anything of macOS in it, `mac/` the driver around it, and `bench/` a made-up RX 7600 that QEMU gives to a virtual PC (`vfio-user-pci`). `bench forward` is a second made-up card: it stands behind Apple's own forwarding Metal part and writes down what macOS would have a card do.
 
+`shader/` turns Apple's compiled Metal shaders into code for the RX 7000, with LLVM. It also runs that code on the PC, step by step, and compares every number with the same shader on the PC's own processor: `cargo run --release -- compare <file.bc>...`. Apple's shaders aren't here; the tests use small ones of our own.
+
 ## Build it
 
 On Linux. Every tool is fetched into `target/tools` and checked; nothing is installed.

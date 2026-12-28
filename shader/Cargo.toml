@@ -1,0 +1,8 @@
+[package]
+name = "shader"
+version = "0.1.0"
+edition = "2021"
+description = "Turns Apple's compiled Metal shaders into code for AMD's RDNA 3 cards"
+license = "BSD-3-Clause"
+
+[workspace]
