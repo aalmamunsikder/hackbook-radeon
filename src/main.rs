@@ -18,10 +18,11 @@ fn main() -> ExitCode {
             let chips = chips.ok_or("the chips are 22 and 24".to_owned());
             chips.and_then(|chips| pack::pack(Path::new(folder), &chips, Path::new(out)))
         }
-        ["image", file, out] => {
+        ["image", file, out, ref own @ ..] => {
             let bytes = fs::read(file).map_err(|fault| format!("{file}: {fault}"));
             let kexts = ["com.apple.kext.AMDRadeonX6000HWLibs", "com.apple.kext.AMDRadeonX6000", "com.apple.kext.AMDRadeonX6000Framebuffer", "com.apple.driver.AppleGraphicsDevicePolicy"];
-            bytes.and_then(|bytes| image::write(&bytes, &kexts, 0x4000_0000, Path::new(out)))
+            let kexts = if own.is_empty() { &kexts[..] } else { own };
+            bytes.and_then(|bytes| image::write(&bytes, kexts, 0x4000_0000, Path::new(out)))
         }
         _ => Err(HELP.to_owned()),
     };

@@ -18,7 +18,7 @@ It adds the missing chips to Apple's own Radeon drivers while macOS starts, so a
 The versions for laptops are in the list too, but the built-in screen is often connected to the graphics of the processor.
 Cards that macOS runs by itself (RX 6600, 6600 XT, 6800, 6800 XT, most 6900 XT) only get the board check switched off, so `agdpmod=pikera` isn't needed. With the Mac model MacPro7,1 it stays as it is: Apple's check doesn't know that model.
 
-macOS: only Sequoia so far, checked with 15.8.5. On any other version the driver does nothing.
+macOS: only Sequoia so far, checked with 15.8.5. Its installer (15.4.1) has only Apple's display driver, and our changes fit there too. On any other version the driver does nothing.
 
 **RX 7000: in the making.** In a virtual Mac, our own driver starts a made-up RX 7600 and gives macOS its screens: it takes over the picture of the PC's start, sets other sizes, and runs two monitors, which can be pulled out and plugged in again. No real card has run it yet. Metal is separate for now: behind Apple's own forwarding part, our code draws the login screen, windows, a web page and simple 2D and 3D scenes of macOS on the made-up card. It isn't in the driver yet, so there is nothing to test for now.
 
@@ -71,6 +71,7 @@ The check against Apple's code needs the file `SystemKernelExtensions.kc` of you
 
 ```
 kext/test/run.sh <SystemKernelExtensions.kc>
+kext/test/installer.sh <BaseSystemKernelExtensions.kc>   # of an installer
 RADEON_KC=<SystemKernelExtensions.kc> cargo test --release
 ```
 
