@@ -24,11 +24,17 @@ macOS: only Sequoia so far, checked with 15.8.5. On any other version the driver
 
 ## Test it
 
-You need a desktop PC that starts macOS Sequoia with OpenCore, one of these cards, and an empty USB stick. The package makes a test stick from your own startup files. Your normal ones stay as they are, and the way back is to take the stick out.
+You need a desktop PC that starts macOS Sequoia with OpenCore, and one of these cards. **Put the driver on a USB stick with a copy of your startup files, not on the drive.** Then the way back is to take the stick out.
 
-1. Get the package from [Releases](../../releases) and read **Read me first.pdf**.
-2. Make the stick, start with it, and make the report.
-3. Send the report as a [new issue](../../issues/new/choose). A black screen teaches us as much as a desktop does.
+1. Get **HackbookRadeon.kext** from [Releases](../../releases), and [Lilu](https://github.com/acidanthera/Lilu/releases) 1.7.2 or newer if you don't have it.
+2. Add both to `EFI/OC/Kexts` and to `Kernel > Add` in `config.plist`, HackbookRadeon after Lilu.
+3. Switch WhateverGreen off, and every other Radeon driver too. If the screen stays black, try once more with WhateverGreen.
+4. Take out a false card number (`device-id`) if your files give the card one, and `-radvesa` from the boot arguments.
+5. Add the boot argument `-radeondbg`, start, and tell us in a [new issue](../../issues/new/choose) what you saw. A black screen teaches us as much as a desktop does.
+
+If the screen stays black, the boot argument `-radeonoff` starts macOS without the driver, with a plain picture.
+
+The next version of [Hackbook](https://github.com/aalmamunsikder/hackbook) is planned to add the driver by itself for the cards that need it.
 
 ## How it works
 
@@ -56,10 +62,10 @@ On Linux. Every tool is fetched into `target/tools` and checked; nothing is inst
 ```
 kext/get.sh
 kext/build.sh target/tools/firmware
-tester/guide.py && tester/pack.py
+kext/zip.py
 ```
 
-GitHub Actions does the same on every push, so the package can be compared with the source.
+GitHub Actions does the same on every push, so the driver of a release can be compared with the source. `tester/` makes a package that prepares a test stick inside macOS; it's under "Artifacts" of each run.
 
 The check against Apple's code needs the file `SystemKernelExtensions.kc` of your own macOS. It's Apple's and isn't here:
 

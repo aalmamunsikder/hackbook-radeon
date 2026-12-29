@@ -4,7 +4,7 @@
 # and MacKernelSDK and Lilu (sources) in target/tools/src. Nothing of this is installed on the system.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-tools=$PWD/target/tools; out=$PWD/target/kext; name=HackbookRadeon; version=0.2.1
+tools=$PWD/target/tools; out=$PWD/target/kext; name=HackbookRadeon; version=0.2.2
 cargo run -q --release -- pack "${1:-/lib/firmware/amdgpu}" "$out/firmware" 22 24
 flags=(-target x86_64-apple-macos11.0 -nostdinc -Os -mkernel -fno-builtin -fno-common -msoft-float -fvisibility=hidden
   -fno-stack-protector -fno-asynchronous-unwind-tables -Wall -Wextra -Wno-unused-parameter -Wno-inconsistent-missing-override
@@ -32,7 +32,7 @@ bundle=$out/$name.kext; rm -rf "$bundle"; mkdir -p "$bundle/Contents/MacOS"
 "$tools"/mac/bin/x86_64-apple-darwin*-ld -arch x86_64 -kext -platform_version macos 11.0 11.0 \
   "${objects[@]}" -L"$tools/src/MacKernelSDK/Library/universal" -lkmodc++ -lkmod -o "$bundle/Contents/MacOS/$name"
 "$tools"/mac/bin/x86_64-apple-darwin*-strip -S "$bundle/Contents/MacOS/$name"
-cp kext/Info.plist "$bundle/Contents/"; mkdir -p "$bundle/Contents/Resources"; cp kext/LICENSE-AMD.txt "$bundle/Contents/Resources/"
+cp kext/Info.plist "$bundle/Contents/"; mkdir -p "$bundle/Contents/Resources"; cp LICENSE kext/LICENSE-AMD.txt "$bundle/Contents/Resources/"
 # macOS has none of these for drivers. OpenCore leaves out a driver that asks for one, and says so only in its log.
 if "$tools/mac/bin/llvm-nm" -u "$bundle/Contents/MacOS/$name" | grep -E '___cxa_atexit|__Unwind|___gxx|___stack_chk|dyld'; then
   echo "The driver asks for functions that macOS does not have for drivers." >&2; exit 1

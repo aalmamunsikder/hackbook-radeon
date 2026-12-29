@@ -5,7 +5,7 @@ labels: ["test report"]
 body:
   - type: markdown
     attributes:
-      value: "Run **2-make-report.command** first (step 3 in the guide). **Please don't add your EFI folder or `config.plist`.** They hold serial numbers; the report has them taken out."
+      value: "**Please don't add your EFI folder or `config.plist`.** They hold serial numbers."
   - type: input
     id: card
     attributes: { label: Card, description: Maker and model, placeholder: Sapphire Pulse RX 6700 XT }
@@ -26,8 +26,8 @@ body:
     validations: { required: true }
   - type: dropdown
     id: try
-    attributes: { label: "Which try?", options: ["First try (without WhateverGreen)", "Second try (with WhateverGreen)"] }
+    attributes: { label: "WhateverGreen", options: ["Off", "On"] }
   - type: textarea
     id: report
-    attributes: { label: Report and photo, description: "Drag the file \"Radeon report ....zip\" and your photo in here" }
+    attributes: { label: What the driver says, or a photo, description: "If macOS came up, open Terminal and paste what `ioreg -r -c HackbookRadeon` says. With `-radeondbg`, also drag in the file `/var/log/HackbookRadeon.txt`. If it did not come up, a photo of the screen is enough" }
     validations: { required: true }
